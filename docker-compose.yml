@@ -1,0 +1,119 @@
+services:
+  api:
+    build: .
+    container_name: iidrc_api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://postgres:niyaz2004@db:5432/iidrc_db
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - .:/app
+      - iidrc_imports_tmp:/tmp/iidrc_imports
+      - iidrc_zip_spool:/tmp/iidrc_zip_spool
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  celery_worker:
+    build: .
+    container_name: iidrc_celery_worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://postgres:niyaz2004@db:5432/iidrc_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_CONCURRENCY=2
+      - CELERY_MAX_TASKS_PER_CHILD=50
+    volumes:
+      - .:/app
+      - iidrc_imports_tmp:/tmp/iidrc_imports
+      - iidrc_zip_spool:/tmp/iidrc_zip_spool
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: /app/start_worker.sh worker
+
+  celery_beat:
+    build: .
+    container_name: iidrc_celery_beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://postgres:niyaz2004@db:5432/iidrc_db
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - .:/app
+      - iidrc_imports_tmp:/tmp/iidrc_imports
+      - iidrc_zip_spool:/tmp/iidrc_zip_spool
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: /app/start_worker.sh beat
+
+  flower:
+    build: .
+    container_name: iidrc_flower
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "5555:5555"
+    env_file:
+      - .env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: /app/start_worker.sh flower
+
+  db:
+    image: postgres:16-alpine
+    container_name: iidrc_db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=niyaz2004
+      - POSTGRES_DB=iidrc_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d iidrc_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: iidrc_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:
+  iidrc_imports_tmp:
+  iidrc_zip_spool:

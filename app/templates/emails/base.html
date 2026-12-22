@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="x-apple-disable-message-reformatting" />
+  <title>{% block title %}{{ email_title or brand_short }}{% endblock %}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#faf9f6;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;color:#111827;-webkit-font-smoothing:antialiased;">
+  {% if preheader %}
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;mso-hide:all;">{{ preheader }}</div>
+  {% endif %}
+
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;background-color:#faf9f6;mso-table-lspace:0pt;mso-table-rspace:0pt;">
+    <tr>
+      <td align="center" style="padding:32px 16px;">
+        <!-- Main Card -->
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;border-collapse:collapse;background-color:#ffffff;border:1px solid #e7e5e4;border-radius:10px;overflow:hidden;mso-table-lspace:0pt;mso-table-rspace:0pt;">
+          <!-- Gold Accent Top Bar -->
+          <tr>
+            <td style="height:4px;background-color:#c8922b;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
+
+          <!-- Header / Brand Masthead -->
+          <tr>
+            <td style="padding:28px 36px 20px 36px;border-bottom:1px solid #e7e5e4;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                <tr>
+                  <td align="left" valign="middle">
+                    {% if logo_url %}
+                      <img src="{{ logo_url }}" alt="{{ brand_short }}" width="150" style="display:block;border:0;height:auto;max-height:46px;outline:none;text-decoration:none;" />
+                    {% else %}
+                      <span style="font-size:22px;font-weight:700;letter-spacing:-0.025em;color:#111827;">{{ brand_short }}</span><span style="display:inline-block;width:6px;height:6px;background-color:#c8922b;border-radius:50%;margin-left:4px;vertical-align:middle;"></span>
+                      <div style="font-size:11px;color:#4b5563;margin-top:2px;letter-spacing:0.03em;text-transform:uppercase;">{{ brand_name }}</div>
+                    {% endif %}
+                  </td>
+                  {% if badge_label %}
+                  <td align="right" valign="middle">
+                    <span style="display:inline-block;padding:5px 12px;background-color:#fdf8ee;border:1px solid #c8922b;border-radius:999px;font-size:11px;font-weight:600;color:#b07d1e;letter-spacing:0.03em;text-transform:uppercase;white-space:nowrap;">
+                      {{ badge_label }}
+                    </span>
+                  </td>
+                  {% endif %}
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Body Slot -->
+          <tr>
+            <td style="padding:32px 36px;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:15px;line-height:1.6;color:#111827;">
+              {% block content %}
+              <p style="margin:0 0 16px 0;">{{ body_intro or "" }}</p>
+              {% endblock %}
+
+              {% if cta_url and cta_label %}
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0 8px 0;border-collapse:collapse;">
+                <tr>
+                  <td align="center" bgcolor="#c8922b" style="border-radius:6px;border:1px solid #b07d1e;background-color:#c8922b;">
+                    <a href="{{ cta_url }}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 24px;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;letter-spacing:0.01em;">
+                      {{ cta_label }}
+                    </a>
+                  </td>
+                </tr>
+              </table>
+              {% endif %}
+            </td>
+          </tr>
+
+          <!-- Metadata / Audit Strip -->
+          {% if case_no or reference_id %}
+          <tr>
+            <td style="padding:14px 36px;background-color:#fdf8ee;border-top:1px solid #e7e5e4;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.5;color:#4b5563;">
+              {% if case_no %}<strong style="color:#111827;">Case No.:</strong> {{ case_no }}{% endif %}
+              {% if case_no and reference_id %} &nbsp;&middot;&nbsp; {% endif %}
+              {% if reference_id %}<strong style="color:#111827;">Ref ID:</strong> {{ reference_id }}{% endif %}
+              &nbsp;&middot;&nbsp; <strong style="color:#111827;">Timestamp:</strong> {{ sent_at_ist }}
+            </td>
+          </tr>
+          {% endif %}
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding:22px 36px;background-color:#faf9f6;border-top:1px solid #e7e5e4;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.5;color:#4b5563;">
+              <p style="margin:0 0 6px 0;">
+                This communication is issued by <strong style="color:#111827;">{{ brand_name }}</strong> under applicable Online Dispute Resolution procedures. Please do not reply directly if automated; reach support at
+                <a href="mailto:{{ support_email }}" style="color:#b07d1e;text-decoration:none;">{{ support_email }}</a>.
+              </p>
+              <p style="margin:0;font-size:11px;color:#6b7280;">
+                &copy; {{ year }} {{ brand_short }}. Confidential &mdash; intended strictly for the named recipient(s).
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

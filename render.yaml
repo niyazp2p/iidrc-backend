@@ -1,0 +1,123 @@
+databases:
+  - name: postgres
+    plan: free # Upgrade to basic-256mb / starter for demo reliability
+    databaseName: iidrc_db
+    user: postgres
+    region: singapore
+
+services:
+  - type: redis
+    name: iidrc-redis
+    plan: free # Upgrade to starter for higher memory ceiling
+    region: singapore
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  - type: web
+    name: iidrc-backend
+    runtime: docker
+    plan: starter
+    region: singapore
+    healthCheckPath: /health
+    envVars: &common_env
+      - key: ENVIRONMENT
+        value: production
+      - key: DEMO_MODE
+        value: "true"
+      - key: USE_MOCK_NOTICES
+        value: "true"
+      - key: USE_MOCK_SMS
+        value: "true"
+      - key: USE_MOCK_WHATSAPP
+        value: "true"
+      - key: USE_MOCK_PAYMENTS
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: REFRESH_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: iidrc-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: iidrc-redis
+          property: connectionString
+      - key: CORS_ORIGINS
+        value: '["http://localhost:3000","https://your-frontend-domain.com"]'
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: BRAND_LOGO_URL
+        sync: false
+
+  - type: worker
+    name: iidrc-worker
+    runtime: docker
+    plan: starter
+    region: singapore
+    dockerCommand: /app/start_worker.sh worker
+    envVars:
+      - key: CELERY_CONCURRENCY
+        value: "2"
+      - key: CELERY_MAX_TASKS_PER_CHILD
+        value: "25"
+      - key: ENVIRONMENT
+        value: production
+      - key: DEMO_MODE
+        value: "true"
+      - key: USE_MOCK_NOTICES
+        value: "true"
+      - key: USE_MOCK_SMS
+        value: "true"
+      - key: USE_MOCK_WHATSAPP
+        value: "true"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: iidrc-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: iidrc-redis
+          property: connectionString
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: BRAND_LOGO_URL
+        sync: false
+
+  - type: worker
+    name: iidrc-beat
+    runtime: docker
+    plan: starter
+    region: singapore
+    dockerCommand: /app/start_worker.sh beat
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: iidrc-redis
+          property: connectionString
+      - key: DATABASE_URL
+        fromDatabase:
+          name: iidrc-postgres
+          property: connectionString
