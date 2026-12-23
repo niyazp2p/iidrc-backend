@@ -13,6 +13,7 @@ from app.core.rbac import register_principal_loader
 from app.core.redis_client import check_redis_health, close_async_redis
 from app.modules.admin_iam.router import router as admin_iam_router
 from app.modules.admin_portal.router import router as admin_portal_router
+from app.modules.arbitrators.router import router as arbitrators_router
 from app.modules.audit.router import router as audit_router
 from app.modules.auth.loader import load_principal
 from app.modules.auth.router import router as auth_router
@@ -20,16 +21,16 @@ from app.modules.case_imports.bulk_router import router as case_imports_bulk_rou
 from app.modules.case_imports.router import router as case_imports_router
 from app.modules.case_managers.router import router as case_managers_router
 from app.modules.cases.router import router as cases_router
-from app.modules.jobs.router import router as jobs_router
-from app.modules.leads.router import router as leads_router
-from app.modules.platform_users.router import router as platform_users_router
-from app.modules.arbitrators.router import router as arbitrators_router
-from app.modules.vault.router import case_vault_router, docs_router
-from app.modules.workflow.router import router as workflow_router
 from app.modules.hearings.router import case_hearings_router, hearings_router
 from app.modules.invoicing.router import admin_invoices_router, webhooks_router
+from app.modules.jobs.router import router as jobs_router
+from app.modules.leads.router import router as leads_router
 from app.modules.mis.router import router as mis_router
 from app.modules.notices.router import bulk_notices_router, case_notices_router
+from app.modules.platform_users import router as platform_users_router_module
+from app.modules.platform_users.router import router as platform_users_router
+from app.modules.vault.router import case_vault_router, docs_router
+from app.modules.workflow.router import router as workflow_router
 from app.workers.celery_app import celery_app
 
 configure_logging()
@@ -51,7 +52,9 @@ def _ping_celery_workers() -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]")
+    logger.info(
+        f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]"
+    )
     configure_cloudinary()
     yield
     await close_async_redis()
@@ -90,6 +93,11 @@ def create_app() -> FastAPI:
     app.include_router(audit_router, prefix=settings.API_V1_PREFIX)
     app.include_router(case_managers_router, prefix=settings.API_V1_PREFIX)
     app.include_router(platform_users_router, prefix=settings.API_V1_PREFIX)
+
+    client_portal_router = getattr(platform_users_router_module, "client_router", None)
+    if client_portal_router is not None:
+        app.include_router(client_portal_router, prefix=settings.API_V1_PREFIX)
+
     app.include_router(leads_router, prefix=settings.API_V1_PREFIX)
     app.include_router(case_imports_router, prefix=settings.API_V1_PREFIX)
     app.include_router(case_imports_bulk_router, prefix=settings.API_V1_PREFIX)
