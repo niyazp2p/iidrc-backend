@@ -3672,8 +3672,7 @@ def run_confirm_and_create_cases_sync(
                                 case_id=case.id,
                                 from_status=None,
                                 to_status=case.status,
-                                actor_id=resolved_actor_id,
-                                actor_staff_code_snapshot=actor_staff_code,
+                                changed_by_id=resolved_actor_id,
                                 reason=assign_reason,
                             )
                         )
@@ -3856,16 +3855,17 @@ def run_confirm_and_create_cases_sync(
         if actor_user is not None and actor_user.email:
             summary_email_ctx = {
                 "to_email": actor_user.email,
-                "recipient_name": actor_user.full_name,
+                "full_name": actor_user.full_name,
                 "batch_code": batch.batch_code,
-                "org_name": org_name,
-                "created_count": created_count,
-                "skipped_count": skipped_count,
-                "failed_count": failed_count,
-                "promoted_docs_count": promoted_docs_count,
-                "folder_code": folder.folder_code if folder else None,
+                "file_name": batch.file_name,
+                "status": batch.status,
+                "total_rows": batch.total_rows,
+                "valid_rows": batch.valid_rows,
+                "invalid_rows": batch.invalid_rows,
+                "created_cases_count": batch.created_cases_count,
                 "completed_at_ist": ts_ist,
                 "batch_id": str(batch.id),
+                "is_org_recipient": batch.source_type == CaseImportSourceType.ORG_REQUEST.value,
             }
 
         if job_id:
