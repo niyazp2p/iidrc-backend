@@ -1,0 +1,4 @@
+Name of the Borrower *,Borrower's Email *,Borrower's Number *,Borrower's Address *,Loan ID *,Name of the Co-borrower 1,Co-borrower's Email1,Co-borrower's Number 1
+Rohan Sharma,rohan.sharma@example.com,9876543210,"14 MG Road, New Delhi 110001",LN100234,Priya Sharma,priya.sharma@example.com,9876543211
+Ananya Verma,ananya.verma@example.com,9876543212,"22 Link Road, Mumbai 400001",LN100235,,,
+Vikram Nair,vikram.nair@example.com,123,"9 Residency Road, Bengaluru 560001",LN100236,,,

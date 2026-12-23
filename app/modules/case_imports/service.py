@@ -5,20 +5,21 @@ import re
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
 import openpyxl
 import phonenumbers
 from openpyxl.styles import Alignment, Font, PatternFill
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.core.audit import AuditEvent, write_audit_log_async, write_audit_log_sync
 from app.core.cloudinary_storage import (
     build_import_folder,
+    configure_cloudinary,
     delete_asset_sync,
     generate_signed_url,
     sanitize_filename,
@@ -131,23 +132,19 @@ _REQUIRED_CORE_HEADERS = (
     "loan_id",
 )
 
-# Maps normalized Excel/CSV header names (Sheet1 screenshot + legacy Phase 5) -> canonical keys
 _HEADER_ALIASES: dict[str, str] = {
-    # Primary Borrower / Respondent
     "name_of_the_borrower": "respondent_name",
     "name_of_borrower": "respondent_name",
     "borrower_name": "respondent_name",
     "borrowers_name": "respondent_name",
     "respondent_name": "respondent_name",
     "respondent_full_name": "respondent_name",
-    # Borrower Email
     "borrowers_email": "respondent_email",
     "borrower_email": "respondent_email",
     "borrowers_email_id": "respondent_email",
     "borrower_email_id": "respondent_email",
     "respondent_email": "respondent_email",
     "email": "respondent_email",
-    # Borrower Phone
     "borrowers_number": "respondent_phone",
     "borrower_number": "respondent_phone",
     "borrowers_phone": "respondent_phone",
@@ -158,19 +155,16 @@ _HEADER_ALIASES: dict[str, str] = {
     "phone": "respondent_phone",
     "mobile": "respondent_phone",
     "contact_number": "respondent_phone",
-    # Borrower Address
     "borrowers_address": "respondent_address",
     "borrower_address": "respondent_address",
     "respondent_address": "respondent_address",
     "address": "respondent_address",
-    # Loan ID
     "loan_id": "loan_id",
     "loan_no": "loan_id",
     "loan_number": "loan_id",
     "loan_account_no": "loan_id",
     "loan_account_number": "loan_id",
     "lan": "loan_id",
-    # Co-borrower 1 (optional)
     "name_of_the_co_borrower_1": "co_borrower_1_name",
     "name_of_co_borrower_1": "co_borrower_1_name",
     "co_borrower_1_name": "co_borrower_1_name",
@@ -186,7 +180,6 @@ _HEADER_ALIASES: dict[str, str] = {
     "co_borrower_1_number": "co_borrower_1_phone",
     "co_borrower_1_phone": "co_borrower_1_phone",
     "co_borrower_phone": "co_borrower_1_phone",
-    # Extended / Legacy Phase 5 fields (optional)
     "title": "title",
     "case_title": "title",
     "dispute_category": "dispute_category",
@@ -252,9 +245,29 @@ _REQUEST_CHANGES_ALLOWED_STATUSES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Internal Helpers: Normalization, Parsing, Validation
-# ---------------------------------------------------------------------------
+def _resolve_user_role_code_sync(session: Session, user: User | None) -> str:
+    if user is None:
+        return "SYSTEM"
+    codes = list(
+        session.execute(
+            select(Role.code)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(UserRole.user_id == user.id)
+        )
+        .scalars()
+        .all()
+    )
+    for preferred in (
+        RoleCode.SUPER_ADMIN.value,
+        RoleCode.ADMIN.value,
+        RoleCode.CASE_MANAGER.value,
+        RoleCode.CLAIMANT.value,
+        RoleCode.ARBITRATOR.value,
+        RoleCode.RESPONDENT.value,
+    ):
+        if preferred in codes:
+            return preferred
+    return codes[0] if codes else "SYSTEM"
 
 
 def _normalize_header(raw: Any) -> str:
@@ -328,10 +341,6 @@ def _normalize_phone_in(raw: Any) -> tuple[str | None, str | None]:
 def _parse_rows_from_bytes(
     data: bytes, file_format: str
 ) -> tuple[list[str], set[str], list[tuple[int, dict[str, str]]]]:
-    """
-    Reads Sheet1 (fallback: Cases -> first worksheet) for XLSX or UTF-8 CSV.
-    Returns (raw_headers, canonical_header_set, [(excel_row_number, canonical_dict), ...]).
-    """
     raw_headers: list[str] = []
     canonical_headers: list[str] = []
     parsed_rows: list[tuple[int, dict[str, str]]] = []
@@ -339,7 +348,6 @@ def _parse_rows_from_bytes(
     if file_format == CaseImportFileFormat.XLSX.value:
         wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
         try:
-            target_ws = None
             lower_map = {name.strip().lower(): name for name in wb.sheetnames}
             if "sheet1" in lower_map:
                 target_ws = wb[lower_map["sheet1"]]
@@ -404,8 +412,7 @@ def _parse_rows_from_bytes(
             if has_any:
                 parsed_rows.append((row_idx, row_dict))
 
-    canonical_set = {h for h in canonical_headers if h}
-    return raw_headers, canonical_set, parsed_rows
+    return raw_headers, {h for h in canonical_headers if h}, parsed_rows
 
 
 def _validate_single_row(
@@ -453,7 +460,6 @@ def _validate_single_row(
             )
         seen_loan_ids.add(loan_id)
 
-    # Optional Co-borrower 1
     co_name = _get("co_borrower_1_name") or None
     co_email = _get("co_borrower_1_email").lower() or None
     co_phone_raw = _get("co_borrower_1_phone") or None
@@ -473,7 +479,6 @@ def _validate_single_row(
         if co_phone_err:
             errors.append({"field": "co_borrower_1_phone", "message": co_phone_err})
 
-    # Optional claim/dispute fields
     claim_amount, amt_err = _parse_optional_decimal(raw.get("claim_amount"))
     if amt_err:
         errors.append({"field": "claim_amount", "message": amt_err})
@@ -532,16 +537,7 @@ def _validate_single_row(
         default_date=default_date,
         description=_get("description") or None,
     )
-    return (
-        CaseImportRowStatus.VALID.value,
-        normalized.model_dump(mode="json"),
-        [],
-    )
-
-
-# ---------------------------------------------------------------------------
-# Template Generator (Styled Sheet1 + Instructions)
-# ---------------------------------------------------------------------------
+    return CaseImportRowStatus.VALID.value, normalized.model_dump(mode="json"), []
 
 
 def build_import_template_xlsx(*, mode: str = "simple") -> bytes:
@@ -605,14 +601,13 @@ def build_import_template_xlsx(*, mode: str = "simple") -> bytes:
     ws.row_dimensions[1].height = 28
     ws.freeze_panes = "A2"
 
-    # Instructions sheet
     info = wb.create_sheet("Instructions")
     info.column_dimensions["A"].width = 32
     info.column_dimensions["B"].width = 72
     rows_info = [
         ("Sheet Name", "Keep case data on Sheet1. Columns marked with * are required."),
         ("Claim Amount", "Optional during organization intake; Admin can fill inline before/after confirmation."),
-        ("ZIP Naming Convention", "Name PDFs starting with the exact Loan ID followed by _ or - (e.g., LN100234_LoanAgreement.pdf, LN100234_SOA.pdf, LN100234_KYC.pdf)."),
+        ("ZIP Naming Convention", "Name PDFs starting with the exact Loan ID followed by _ or - (e.g., LN100234_SOA.pdf)."),
         ("Allowed Document Types", ".pdf, .jpg, .jpeg, .png, .docx (max 200 MB ZIP archive)."),
         ("Co-borrower Fields", "Optional. If Email1 or Number 1 is entered, Name of the Co-borrower 1 is required."),
         ("Phone Numbers", "10-digit Indian mobile numbers or E.164 format (+91...)."),
@@ -627,11 +622,6 @@ def build_import_template_xlsx(*, mode: str = "simple") -> bytes:
     return buf.getvalue()
 
 
-# ---------------------------------------------------------------------------
-# Storage Staging & Cleanup Helpers
-# ---------------------------------------------------------------------------
-
-
 def _cleanup_storage_ref(public_id: str | None, url: str | None) -> None:
     if url and url.startswith("local://"):
         try:
@@ -640,11 +630,15 @@ def _cleanup_storage_ref(public_id: str | None, url: str | None) -> None:
             logger.warning(f"Failed removing local staged file {url}: {exc}")
         return
     if public_id:
-        delete_asset_sync(
-            public_id=public_id,
-            resource_type="raw",
-            delivery_type="authenticated",
-        )
+        try:
+            configure_cloudinary()
+            delete_asset_sync(
+                public_id=public_id,
+                resource_type="raw",
+                delivery_type="authenticated",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed deleting Cloudinary asset {public_id}: {exc}")
 
 
 def _download_staged_bytes_sync(storage_public_id: str | None, storage_url: str | None) -> bytes:
@@ -655,6 +649,7 @@ def _download_staged_bytes_sync(storage_public_id: str | None, storage_url: str 
         return p.read_bytes()
     if not storage_public_id:
         raise StorageError("Import file storage reference is missing.")
+    configure_cloudinary()
     signed = generate_signed_url(
         public_id=storage_public_id,
         resource_type="raw",
@@ -674,7 +669,6 @@ async def _stage_spreadsheet_async(
     file_name: str,
     data: bytes,
 ) -> tuple[str | None, str, str]:
-    """Returns (public_id, url, file_format)."""
     ext = Path(file_name).suffix.lower()
     if ext not in {".xlsx", ".csv"}:
         raise ValidationDomainError("Only .xlsx or .csv files are supported.")
@@ -689,6 +683,7 @@ async def _stage_spreadsheet_async(
     )
     safe_name = sanitize_filename(file_name)
     try:
+        configure_cloudinary()
         asset = await upload_bytes_async(
             data=data,
             filename=safe_name,
@@ -713,7 +708,6 @@ async def _stage_zip_async(
     zip_file_name: str,
     data: bytes,
 ) -> tuple[str | None, str]:
-    """Validates ZIP magic bytes + size cap and stages to shared disk / Cloudinary / local fallback."""
     ext = Path(zip_file_name).suffix.lower()
     if ext != ".zip":
         raise ValidationDomainError("Documents archive must be a .zip file.")
@@ -735,6 +729,7 @@ async def _stage_zip_async(
         return None, f"local://{dest}"
 
     try:
+        configure_cloudinary()
         asset = await upload_bytes_async(
             data=data,
             filename=safe_name,
@@ -750,11 +745,6 @@ async def _stage_zip_async(
         dest.write_bytes(data)
         logger.warning(f"Cloudinary raw ZIP staging failed for {safe_name}; staged locally at {dest}")
         return None, f"local://{dest}"
-
-
-# ---------------------------------------------------------------------------
-# Role / Tenant Access & Assignee Validation Helpers
-# ---------------------------------------------------------------------------
 
 
 def _is_platform_staff_reader(principal: AuthenticatedPrincipal) -> bool:
@@ -898,11 +888,6 @@ def _enqueue_celery_safely(
     except Exception as exc:
         logger.warning(f"Failed to enqueue Celery task {task_name} ({task_id}): {exc}")
         return False
-
-
-# ---------------------------------------------------------------------------
-# Summary Hydrators
-# ---------------------------------------------------------------------------
 
 
 async def _hydrate_batch_summaries(
@@ -1079,11 +1064,6 @@ async def _hydrate_folder_summaries(
     return items
 
 
-# ---------------------------------------------------------------------------
-# Upload / Org Request / Resubmit Services
-# ---------------------------------------------------------------------------
-
-
 async def upload_admin_batch(
     db: AsyncSession,
     *,
@@ -1195,16 +1175,10 @@ async def create_org_bulk_request(
     meta: RequestMeta,
 ) -> ImportBatchCreateResponse:
     if principal.claimant_org_id is None:
-        raise ForbiddenError(
-            "No claimant organization is bound to this account.",
-            code="ORG_NOT_BOUND",
-        )
+        raise ForbiddenError("No claimant organization is bound to this account.", code="ORG_NOT_BOUND")
     org = await db.get(ClientOrg, principal.claimant_org_id)
     if org is None or not org.is_active:
-        raise ForbiddenError(
-            "Organization is inactive or unavailable.",
-            code="ORG_INACTIVE",
-        )
+        raise ForbiddenError("Organization is inactive or unavailable.", code="ORG_INACTIVE")
 
     batch_id = uuid.uuid4()
     batch_code = await next_batch_code(db)
@@ -1390,7 +1364,6 @@ async def resubmit_org_bulk_request(
         batch.storage_public_id = new_pub
         batch.storage_url = new_url
 
-        # Clear prior staging rows cleanly before re-parse
         old_rows = list(
             (await db.execute(select(CaseImportRow).where(CaseImportRow.batch_id == batch.id)))
             .scalars()
@@ -1411,7 +1384,6 @@ async def resubmit_org_bulk_request(
             zip_file_name=clean_zip,
             data=zip_bytes,
         )
-        # Remove only unpromoted artifacts (never touch promoted Vault documents)
         unpromoted = list(
             (
                 await db.execute(
@@ -1436,7 +1408,6 @@ async def resubmit_org_bulk_request(
         batch.missing_pdf_count = 0
         batch.orphan_pdf_count = 0
     elif batch.zip_status == BatchZipStatus.MATCHED.value:
-        # Existing extracted artifacts will be re-matched against the new Excel rows
         batch.missing_pdf_count = 0
         batch.orphan_pdf_count = 0
 
@@ -1487,7 +1458,6 @@ async def resubmit_org_bulk_request(
     org = await db.get(ClientOrg, principal.claimant_org_id)
     await db.commit()
 
-    # Delete superseded raw blobs strictly after DB commit
     for pub_id, url in old_refs_to_cleanup:
         _cleanup_storage_ref(pub_id, url)
 
@@ -1528,11 +1498,6 @@ async def resubmit_org_bulk_request(
     )
 
 
-# ---------------------------------------------------------------------------
-# Listings, Detail, Rows & Inline Editing
-# ---------------------------------------------------------------------------
-
-
 async def list_batches(
     db: AsyncSession,
     *,
@@ -1570,7 +1535,6 @@ async def list_batches(
             )
         )
 
-    # Strict role scoping
     if _is_platform_staff_reader(principal):
         pass
     elif principal.has_any_role(RoleCode.CASE_MANAGER):
@@ -1741,7 +1705,7 @@ async def patch_import_row(
             if hit:
                 existing_db_loans.add(hit)
 
-        other_loans = set()
+        other_loans: set[str] = set()
         for (other_raw,) in (
             await db.execute(
                 select(CaseImportRow.raw_data).where(
@@ -1758,12 +1722,40 @@ async def patch_import_row(
         status_val, norm, errs = _validate_single_row(
             merged,
             org_name=org_name,
-            seen_loan_ids=other_loans,
+            seen_loan_ids=set(other_loans),
             existing_db_loan_ids=existing_db_loans,
         )
         row.validation_status = status_val
         row.normalized_data = norm
         row.errors = errs
+
+    # Recompute batch row counters immediately after row edit
+    all_statuses = (
+        await db.execute(
+            select(CaseImportRow.validation_status).where(CaseImportRow.batch_id == batch.id)
+        )
+    ).scalars().all()
+    valid_cnt = sum(
+        1
+        for s in all_statuses
+        if s in {CaseImportRowStatus.VALID.value, CaseImportRowStatus.IMPORTED.value}
+    )
+    invalid_cnt = sum(1 for s in all_statuses if s == CaseImportRowStatus.INVALID.value)
+    batch.total_rows = len(all_statuses)
+    batch.valid_rows = valid_cnt
+    batch.invalid_rows = invalid_cnt
+    if batch.status in {
+        CaseImportBatchStatus.VALIDATED.value,
+        CaseImportBatchStatus.HAS_ERRORS.value,
+    }:
+        has_missing_blocker = (
+            batch.zip_status == BatchZipStatus.MATCHED.value and batch.missing_pdf_count > 0
+        )
+        batch.status = (
+            CaseImportBatchStatus.HAS_ERRORS.value
+            if (invalid_cnt > 0 or has_missing_blocker)
+            else CaseImportBatchStatus.VALIDATED.value
+        )
 
     await write_audit_log_async(
         db,
@@ -1789,19 +1781,10 @@ async def patch_import_row(
     return ImportRowResponse.model_validate(row)
 
 
-# ---------------------------------------------------------------------------
-# Cross-Check Helpers (Two-Way Excel <-> ZIP Artifacts)
-# ---------------------------------------------------------------------------
-
-
 def _reconcile_rows_and_artifacts_common(
     rows: list[CaseImportRow],
     artifacts: list[BulkZipArtifact],
 ) -> tuple[int, int, int, int]:
-    """
-    Mutates rows & artifacts in-memory to align matched_row_id, pdf_match_status,
-    and batch counters. Returns (matched_rows, missing_pdf_count, multiple_pdf_rows, orphan_pdf_count).
-    """
     loan_to_row: dict[str, CaseImportRow] = {}
     for r in rows:
         if r.validation_status == CaseImportRowStatus.SKIPPED.value:
@@ -2032,7 +2015,6 @@ async def verify_batch_excel_vs_zip(
     job_id: uuid.UUID | None = None
     celery_task_id: str | None = None
 
-    # Re-queue ZIP worker only if raw ZIP is still staged and extraction failed/queued
     if (
         batch.zip_status in {BatchZipStatus.QUEUED.value, BatchZipStatus.FAILED.value}
         and (batch.zip_storage_public_id or batch.zip_storage_url)
@@ -2182,11 +2164,6 @@ async def verify_batch_excel_vs_zip(
             else "Two-way Excel vs. ZIP verification report refreshed."
         ),
     )
-
-
-# ---------------------------------------------------------------------------
-# Review Actions: Request Changes / Reject / Archive / Restore
-# ---------------------------------------------------------------------------
 
 
 async def request_changes_on_batch(
@@ -2466,11 +2443,6 @@ async def restore_batch(
     )
 
 
-# ---------------------------------------------------------------------------
-# Threaded Communications (Strict is_internal Isolation)
-# ---------------------------------------------------------------------------
-
-
 async def list_batch_messages(
     db: AsyncSession,
     *,
@@ -2483,7 +2455,6 @@ async def list_batch_messages(
     await _ensure_can_access_batch(db, batch=batch, principal=principal)
 
     filters = [CaseImportMessage.batch_id == batch.id]
-    # Hard neutrality / tenant wall: internal staff notes NEVER returned to external org roles
     if not _is_platform_staff_reader(principal) and not principal.has_any_role(RoleCode.CASE_MANAGER):
         filters.append(CaseImportMessage.is_internal.is_(False))
 
@@ -2542,7 +2513,6 @@ async def create_batch_message(
 
     is_staff = _is_platform_staff_reader(principal) or principal.has_any_role(RoleCode.CASE_MANAGER)
     if not is_staff:
-        # Must hold client:comms:send (CLIENT_VIEWER is blocked)
         if not principal.has_permission("client:comms:send"):
             raise ForbiddenError("Your role has read-only access to bulk request messages.")
         effective_internal = False
@@ -2628,11 +2598,6 @@ async def create_batch_message(
         created_at=msg.created_at,
         created_at_ist=format_ist(msg.created_at),
     )
-
-
-# ---------------------------------------------------------------------------
-# Bulk Case Folders CRUD & Assignment Cascade
-# ---------------------------------------------------------------------------
 
 
 async def create_bulk_folder(
@@ -2845,7 +2810,6 @@ async def assign_bulk_folder(
 
             if cm_user is not None:
                 try:
-                    # Check if already active PRIMARY for this exact CM
                     active_rows = list(
                         (
                             await db.execute(
@@ -2991,11 +2955,6 @@ async def assign_bulk_folder(
         cascade_errors=cascade_errors,
         message="Bulk folder assignment updated.",
     )
-
-
-# ---------------------------------------------------------------------------
-# Confirm Queue Entrypoint (Resolves Folder + Validates Assignees Upfront)
-# ---------------------------------------------------------------------------
 
 
 async def queue_confirm_batch(
@@ -3156,11 +3115,6 @@ async def queue_confirm_batch(
         celery_task_id=task_id if queued else None,
         message="Batch confirmation queued. Cases, Vault links, and assignments are processing.",
     )
-
-
-# ---------------------------------------------------------------------------
-# Sync Celery Worker Bridges
-# ---------------------------------------------------------------------------
 
 
 def _ensure_respondent_user_sync(
@@ -3332,7 +3286,6 @@ def run_parse_and_validate_sync(
                 "missing_headers": labels,
             }
 
-        # Clear any leftover staging rows before inserting freshly parsed ones
         for old_r in (
             session.execute(select(CaseImportRow).where(CaseImportRow.batch_id == bid))
             .scalars()
@@ -3392,9 +3345,7 @@ def run_parse_and_validate_sync(
 
         session.flush()
 
-        has_staged_zip = bool(
-            batch.zip_storage_public_id or batch.zip_storage_url
-        )
+        has_staged_zip = bool(batch.zip_storage_public_id or batch.zip_storage_url)
         should_chain_zip = bool(trigger_zip_verify and has_staged_zip)
 
         missing_pdf_count = 0
@@ -3448,6 +3399,19 @@ def run_parse_and_validate_sync(
         else:
             batch.status = CaseImportBatchStatus.VALIDATED.value
 
+        if job_id:
+            try:
+                j = session.get(BackgroundJob, uuid.UUID(str(job_id)))
+                if j is not None:
+                    j.progress_pct = 100
+                    j.processed_count = len(inserted_rows)
+                    j.success_count = valid_count
+                    j.failed_count = invalid_count
+                    j.status = JobStatus.COMPLETED.value
+                    j.finished_at = utcnow()
+            except Exception:
+                pass
+
         result = {
             "status": batch.status.lower(),
             "batch_id": str(bid),
@@ -3459,7 +3423,6 @@ def run_parse_and_validate_sync(
             "chained_zip_verify": should_chain_zip,
         }
 
-    # Strictly post-commit: chain pre-confirm ZIP verifier (zero Excel-vs-ZIP race!)
     if should_chain_zip:
         _enqueue_celery_safely(
             task_name="documents.process_bulk_zip",
@@ -3513,13 +3476,13 @@ def run_confirm_and_create_cases_sync(
         resolved_actor_id = uuid.UUID(actor_id) if actor_id else batch.uploaded_by_id
         actor_user = session.get(User, resolved_actor_id)
         actor_staff_code = actor_user.staff_code if actor_user else None
+        actor_role_code = _resolve_user_role_code_sync(session, actor_user)
 
         org: ClientOrg | None = (
             session.get(ClientOrg, batch.client_org_id) if batch.client_org_id else None
         )
         serial_prefix = (org.serial_prefix or org.code) if org else None
 
-        # Resolve folder (prefer pre-created folder_id from queue_confirm_batch)
         folder: BulkCaseFolder | None = None
         if folder_id:
             folder = session.get(BulkCaseFolder, uuid.UUID(folder_id))
@@ -3661,11 +3624,10 @@ def run_confirm_and_create_cases_sync(
                         session.add(case)
                         session.flush()
 
-                        # Primary Claimant party
                         session.add(
                             CaseParty(
                                 case_id=case.id,
-                                role=PartyRole.CLAIMANT.value,
+                                party_role=PartyRole.CLAIMANT.value,
                                 full_name=str(norm.get("claimant_name") or (org.name if org else "Claimant"))[:160],
                                 email=norm.get("claimant_email"),
                                 phone=norm.get("claimant_phone"),
@@ -3673,7 +3635,6 @@ def run_confirm_and_create_cases_sync(
                             )
                         )
 
-                        # Primary Respondent (Borrower) user & party
                         resp_user_id = _ensure_respondent_user_sync(
                             session,
                             loan_id=loan_id,
@@ -3685,7 +3646,7 @@ def run_confirm_and_create_cases_sync(
                             CaseParty(
                                 case_id=case.id,
                                 user_id=resp_user_id,
-                                role=PartyRole.RESPONDENT.value,
+                                party_role=PartyRole.RESPONDENT.value,
                                 full_name=str(norm["respondent_name"])[:160],
                                 email=norm.get("respondent_email"),
                                 phone=norm.get("respondent_phone"),
@@ -3694,12 +3655,11 @@ def run_confirm_and_create_cases_sync(
                             )
                         )
 
-                        # Optional Co-borrower 1
                         if norm.get("co_borrower_1_name"):
                             session.add(
                                 CaseParty(
                                     case_id=case.id,
-                                    role=PartyRole.RESPONDENT.value,
+                                    party_role=PartyRole.RESPONDENT.value,
                                     full_name=str(norm["co_borrower_1_name"])[:160],
                                     email=norm.get("co_borrower_1_email"),
                                     phone=norm.get("co_borrower_1_phone"),
@@ -3707,7 +3667,6 @@ def run_confirm_and_create_cases_sync(
                                 )
                             )
 
-                        # Status history
                         session.add(
                             CaseStatusHistory(
                                 case_id=case.id,
@@ -3719,7 +3678,6 @@ def run_confirm_and_create_cases_sync(
                             )
                         )
 
-                        # Initialize Stage 01 workflow when registered immediately
                         if register_immediately:
                             _init_workflow_stage_01_sync(
                                 session,
@@ -3728,7 +3686,6 @@ def run_confirm_and_create_cases_sync(
                                 actor_staff_code=actor_staff_code,
                             )
 
-                        # Promote matched ZIP artifacts into Stage 01 Case Vault
                         matched_artifacts = (
                             session.execute(
                                 select(BulkZipArtifact).where(
@@ -3747,22 +3704,21 @@ def run_confirm_and_create_cases_sync(
                             .all()
                         )
                         for art in matched_artifacts:
-                            mime = (
-                                art.mime_type
-                                or mimetypes.guess_type(art.original_filename)[0]
-                                or "application/pdf"
-                            )
+                            orig_name = PurePosixPath(
+                                (art.entry_name or "document.pdf").replace("\\", "/")
+                            ).name
+                            mime = mimetypes.guess_type(orig_name)[0] or "application/pdf"
                             doc = CaseDocument(
                                 case_id=case.id,
                                 stage_no=1,
-                                doc_type=art.doc_type or BulkZipDocType.OTHER.value,
+                                doc_type=art.detected_doc_type or BulkZipDocType.OTHER.value,
                                 visibility=DocumentVisibility.SHARED_WITH_PARTIES.value,
                                 version_no=1,
-                                original_filename=art.original_filename,
+                                original_filename=orig_name,
                                 mime_type=mime[:120],
-                                file_size_bytes=int(art.file_size_bytes or 0),
+                                file_size_bytes=int(art.bytes_size or 0),
                                 cloudinary_public_id=art.cloudinary_public_id,
-                                secure_url=art.secure_url,
+                                secure_url=art.cloudinary_url,
                                 sha256_hash=art.sha256_hash,
                                 uploaded_by_id=resolved_actor_id,
                                 is_locked=False,
@@ -3774,7 +3730,6 @@ def run_confirm_and_create_cases_sync(
                             art.status = BulkZipArtifactStatus.UPLOADED.value
                             promoted_docs_count += 1
 
-                        # Folder Case Manager assignment
                         if cm_user is not None:
                             session.add(
                                 CaseManagerAssignment(
@@ -3789,7 +3744,6 @@ def run_confirm_and_create_cases_sync(
                                 )
                             )
 
-                        # Folder Arbitrator invitation (Vault remains locked until Sec 12(1))
                         if arb_user is not None:
                             session.add(
                                 ArbitratorAssignment(
@@ -3813,23 +3767,24 @@ def run_confirm_and_create_cases_sync(
                         f"Bulk confirm failed for batch {batch.batch_code} row {row.row_number}: {exc}"
                     )
 
-            # Update job progress per chunk
             if job_id:
                 try:
                     j = session.get(BackgroundJob, uuid.UUID(str(job_id)))
                     if j is not None:
                         done = created_count + skipped_count + failed_count
                         j.processed_count = done
+                        j.success_count = created_count
+                        j.failed_count = failed_count
                         total = max(j.total_count or len(rows), 1)
                         j.progress_pct = min(99, int((done / total) * 100))
                 except Exception:
                     pass
             session.flush()
 
-        # Finalize batch counters & status
         batch.created_cases_count = (batch.created_cases_count or 0) + created_count
         if failed_count == 0 and created_count > 0:
             batch.status = CaseImportBatchStatus.COMPLETED.value
+            batch.error_summary = None
         elif created_count > 0 and failed_count > 0:
             batch.status = CaseImportBatchStatus.COMPLETED.value
             batch.error_summary = f"Completed with {failed_count} failed row(s): " + "; ".join(
@@ -3841,7 +3796,6 @@ def run_confirm_and_create_cases_sync(
         else:
             batch.status = CaseImportBatchStatus.COMPLETED.value
 
-        # Schedule raw ZIP cleanup after commit if all done
         if batch.zip_storage_public_id or batch.zip_storage_url:
             raw_zip_to_cleanup = (batch.zip_storage_public_id, batch.zip_storage_url)
             batch.zip_storage_public_id = None
@@ -3855,7 +3809,7 @@ def run_confirm_and_create_cases_sync(
                 action="IMPORT_BATCH_CONFIRMED",
                 actor_id=resolved_actor_id,
                 actor_staff_code_snapshot=actor_staff_code,
-                actor_role_snapshot=actor_user.primary_role if actor_user else "SYSTEM",
+                actor_role_snapshot=actor_role_code,
                 reason=assign_reason,
                 new_value={
                     "status": batch.status,
@@ -3869,7 +3823,6 @@ def run_confirm_and_create_cases_sync(
             ),
         )
 
-        # Prepare post-commit notification contexts
         org_name = org.name if org else "Client Organization"
         ts_ist = format_ist(now_ist())
         if cm_user is not None and cm_user.email and created_count > 0 and folder is not None:
@@ -3920,6 +3873,9 @@ def run_confirm_and_create_cases_sync(
                 j = session.get(BackgroundJob, uuid.UUID(str(job_id)))
                 if j is not None:
                     j.progress_pct = 100
+                    j.processed_count = created_count + skipped_count + failed_count
+                    j.success_count = created_count
+                    j.failed_count = failed_count
                     j.status = (
                         JobStatus.FAILED.value
                         if (created_count == 0 and failed_count > 0)
@@ -3942,7 +3898,6 @@ def run_confirm_and_create_cases_sync(
             "errors": row_errors[:20],
         }
 
-    # Strictly post-commit cleanup & email dispatch
     if raw_zip_to_cleanup is not None:
         _cleanup_storage_ref(*raw_zip_to_cleanup)
     if cm_notify_ctx is not None:
