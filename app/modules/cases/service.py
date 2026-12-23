@@ -168,7 +168,10 @@ async def _ensure_respondent_user_for_case(
         return None
     loan_id_upper = case.loan_id.strip().upper()
     resp_parties = [p for p in parties if p.party_role == PartyRole.RESPONDENT.value]
-    primary_resp = next((p for p in resp_parties if p.is_primary), resp_parties[0] if resp_parties else None)
+    primary_resp = next(
+        (p for p in resp_parties if p.is_primary),
+        resp_parties[0] if resp_parties else None,
+    )
 
     existing = (
         await db.execute(
@@ -324,6 +327,8 @@ async def _build_case_detail(
         loan_id=case.loan_id,
         claimant_org_id=case.claimant_org_id,
         created_by_id=case.created_by_id,
+        import_batch_id=case.import_batch_id,
+        bulk_folder_id=case.bulk_folder_id,
         source_lead_id=case.source_lead_id,
         title=case.title,
         dispute_category=case.dispute_category,
@@ -533,6 +538,7 @@ async def create_case_draft(
         db, principal=principal, payload=payload, register_immediately=False, meta=meta
     )
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case)
 
 
@@ -548,6 +554,7 @@ async def register_case_direct(
     )
     dispatch = await _status_update_dispatch(db, case, "Case registered directly.")
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case, respondent_warning=warning), dispatch
 
 
@@ -579,6 +586,8 @@ async def list_cases(
     status: CaseStatus | None = None,
     dispute_category: str | None = None,
     claimant_org_id: uuid.UUID | None = None,
+    bulk_folder_id: uuid.UUID | None = None,
+    import_batch_id: uuid.UUID | None = None,
     assigned_manager_id: uuid.UUID | None = None,
     stage: int | None = None,
     is_paused: bool | None = None,
@@ -632,6 +641,10 @@ async def list_cases(
         filters.append(func.lower(Case.dispute_category) == dispute_category.strip().lower())
     if claimant_org_id is not None:
         filters.append(Case.claimant_org_id == claimant_org_id)
+    if bulk_folder_id is not None:
+        filters.append(Case.bulk_folder_id == bulk_folder_id)
+    if import_batch_id is not None:
+        filters.append(Case.import_batch_id == import_batch_id)
     if assigned_manager_id is not None:
         subq = select(CaseManagerAssignment.case_id).where(
             CaseManagerAssignment.case_manager_id == assigned_manager_id,
@@ -696,6 +709,8 @@ async def list_cases(
             client_serial_no=c.client_serial_no,
             loan_id=c.loan_id,
             claimant_org_id=c.claimant_org_id,
+            bulk_folder_id=c.bulk_folder_id,
+            import_batch_id=c.import_batch_id,
             title=c.title,
             dispute_category=c.dispute_category,
             claim_amount=c.claim_amount,
@@ -804,6 +819,7 @@ async def update_case(
             raise ConflictError(
                 "An active case with this Loan ID already exists.", code="LOAN_ID_EXISTS"
             ) from exc
+        await db.refresh(case)
 
     return await _build_case_detail(db, case)
 
@@ -860,6 +876,7 @@ async def submit_case(
         ),
     )
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case)
 
 
@@ -910,6 +927,7 @@ async def start_case_review(
         ),
     )
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case)
 
 
@@ -970,6 +988,7 @@ async def approve_case_review(
     )
     dispatch = await _status_update_dispatch(db, case, clean_notes)
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case, respondent_warning=warning), dispatch
 
 
@@ -1019,6 +1038,7 @@ async def return_case_review(
     )
     dispatch = await _status_update_dispatch(db, case, clean_notes)
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case), dispatch
 
 
@@ -1068,6 +1088,7 @@ async def reject_case_review(
     )
     dispatch = await _status_update_dispatch(db, case, clean_reason)
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case), dispatch
 
 
@@ -1243,7 +1264,6 @@ async def reassign_primary_manager(
         old_primary.unassigned_by_id = principal.user_id
         old_primary.unassign_reason = f"Reassigned: {clean_reason}"
 
-    # If the incoming manager is currently an active CO_MANAGER on this case, close that row first
     existing_co = (
         await db.execute(
             select(CaseManagerAssignment)
@@ -1261,7 +1281,6 @@ async def reassign_primary_manager(
         existing_co.unassigned_by_id = principal.user_id
         existing_co.unassign_reason = f"Promoted to PRIMARY: {clean_reason}"
 
-    # Flush BEFORE inserting to satisfy partial unique indexes on (case_id) and (case_id, case_manager_id)
     await db.flush()
 
     new_assignment = CaseManagerAssignment(
@@ -1434,6 +1453,7 @@ async def pause_case(
         ),
     )
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case)
 
 
@@ -1480,6 +1500,7 @@ async def resume_case(
         ),
     )
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case)
 
 
@@ -1537,6 +1558,7 @@ async def _archive_case_with_closure(
     )
     dispatch = await _status_update_dispatch(db, case, clean_reason)
     await db.commit()
+    await db.refresh(case)
     return await _build_case_detail(db, case), dispatch
 
 
