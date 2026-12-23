@@ -34,7 +34,7 @@ from app.core.security import (
     generate_temporary_password,
     hash_opaque_token,
     hash_otp,
-    hash_password,
+    get_password_hash,
     verify_password,
 )
 from app.core.time_utils import format_ist, now_ist, utcnow
@@ -267,7 +267,7 @@ async def register_claimant(
         email=email,
         phone=payload.phone,
         full_name=payload.full_name,
-        password_hash=hash_password(payload.password),
+        password_hash=get_password_hash(payload.password),
         scope=RoleScope.CASE_PARTY.value,
         status=UserStatus.ACTIVE.value,
         token_version=1,
@@ -558,7 +558,7 @@ async def change_password(
     validate_new_password_or_raise(payload.new_password)
 
     now = utcnow()
-    user.password_hash = hash_password(payload.new_password)
+    user.password_hash = get_password_hash(payload.new_password)
     user.must_change_password = False
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -951,7 +951,7 @@ async def reset_password(
     if user.status in {UserStatus.INACTIVE.value, UserStatus.SUSPENDED.value}:
         raise ForbiddenError(f"Account is {user.status}.", code="ACCOUNT_INACTIVE")
 
-    user.password_hash = hash_password(payload.new_password)
+    user.password_hash = get_password_hash(payload.new_password)
     user.must_change_password = False
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -1115,7 +1115,7 @@ async def approve_password_reset_request(
     now = utcnow()
     temp_password = generate_temporary_password(14)
 
-    target_user.password_hash = hash_password(temp_password)
+    target_user.password_hash = get_password_hash(temp_password)
     target_user.must_change_password = True
     target_user.failed_login_attempts = 0
     target_user.locked_until = None
