@@ -89,11 +89,15 @@ def enqueue_case_status_update_email(
     notes: str | None,
     updated_at_ist: str,
     case_id: str,
+    case_url_path: str | None = None,
 ) -> str | None:
     recipients = list(dict.fromkeys(e.strip().lower() for e in to_emails if e and e.strip()))
     if not recipients:
         return None
     status_label = new_status.replace("_", " ").title()
+    resolved_path = (case_url_path or f"/cases/{case_id}").strip()
+    if not resolved_path.startswith("/"):
+        resolved_path = f"/{resolved_path}"
     try:
         res = send_templated_email.delay(
             to_emails=recipients,
@@ -108,7 +112,7 @@ def enqueue_case_status_update_email(
                 "status_label": status_label,
                 "notes": notes,
                 "updated_at_ist": updated_at_ist,
-                "case_url": f"{_frontend_base()}/cases/{case_id}",
+                "case_url": f"{_frontend_base()}{resolved_path}",
             },
             reply_to=_reply_to(),
             reference_id=case_id,

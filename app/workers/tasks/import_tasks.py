@@ -23,6 +23,7 @@ def parse_and_validate_batch(
     self: BaseIIDRCTask,
     *,
     batch_id: str,
+    trigger_zip_verify: bool = False,
     **meta: Any,
 ) -> dict[str, Any]:
     task_id = getattr(self.request, "id", None)
@@ -39,6 +40,7 @@ def parse_and_validate_batch(
             return run_parse_and_validate_sync(
                 batch_id=batch_id,
                 job_id=task_id,
+                trigger_zip_verify=trigger_zip_verify,
             )
         except ImportError:
             logger.warning(
@@ -63,6 +65,17 @@ def confirm_and_create_cases(
     self: BaseIIDRCTask,
     *,
     batch_id: str,
+    actor_id: str | None = None,
+    folder_id: str | None = None,
+    folder_name: str | None = None,
+    case_manager_id: str | None = None,
+    arbitrator_id: str | None = None,
+    register_immediately: bool = True,
+    allow_partial: bool = False,
+    allow_missing_pdfs: bool = False,
+    default_seat_of_arbitration: str = "New Delhi",
+    default_language: str = "English",
+    reason: str | None = None,
     **meta: Any,
 ) -> dict[str, Any]:
     task_id = getattr(self.request, "id", None)
@@ -79,6 +92,17 @@ def confirm_and_create_cases(
             return run_confirm_and_create_cases_sync(
                 batch_id=batch_id,
                 job_id=task_id,
+                actor_id=actor_id,
+                folder_id=folder_id,
+                folder_name=folder_name,
+                case_manager_id=case_manager_id,
+                arbitrator_id=arbitrator_id,
+                register_immediately=register_immediately,
+                allow_partial=allow_partial,
+                allow_missing_pdfs=allow_missing_pdfs,
+                default_seat_of_arbitration=default_seat_of_arbitration,
+                default_language=default_language,
+                reason=reason,
             )
         except ImportError:
             logger.warning(

@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.core.rbac import RoleScope, UserStatus
+from app.core.rbac import ClientOrgRole, UserStatus
 from app.modules.platform_users.models import ClientOrgType, EmpanelmentStatus
 
 _PHONE_PATTERN = re.compile(r"^[+\d][\d\s\-()]{6,31}$")
@@ -12,6 +13,90 @@ _ORG_CODE_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_\-]{1,31}$")
 _GSTIN_PATTERN = re.compile(r"^[0-9A-Z]{15}$")
 _PAN_PATTERN = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
 
+_ALLOWED_CLIENT_USER_STATUSES = {
+    UserStatus.ACTIVE,
+    UserStatus.INACTIVE,
+    UserStatus.SUSPENDED,
+}
+
+class ClaimantOrgUserUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    client_org_role: ClientOrgRole | None = None
+    status: UserStatus | None = None
+    unlink: bool = False
+    reason: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_mutation(self) -> "ClaimantOrgUserUpdateRequest":
+        if not self.unlink and self.client_org_role is None and self.status is None:
+            raise ValueError("Provide client_org_role, status, or unlink=true.")
+        if self.unlink and (self.client_org_role is not None or self.status is not None):
+            raise ValueError("Cannot combine unlink=true with role or status updates.")
+        if self.status is not None and self.status not in _ALLOWED_CLIENT_USER_STATUSES:
+            raise ValueError("status must be ACTIVE, INACTIVE, or SUSPENDED.")
+        return self
+
+
+class ClaimantOrgUserUpdateResponse(BaseModel):
+    org_id: uuid.UUID
+    user_id: uuid.UUID
+    staff_code: str | None = None
+    email: str | None = None
+    full_name: str
+    client_org_role: ClientOrgRole | None = None
+    status: UserStatus
+    unlinked: bool = False
+    sessions_revoked: int = 0
+    message: str
+
+
+class ClientAssignedManagerBrief(BaseModel):
+    user_id: uuid.UUID
+    full_name: str
+    staff_code: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    department: str | None = None
+    designation: str | None = None
+    active_case_count: int = 0
+
+
+class ClientSelfOrgResponse(BaseModel):
+    id: uuid.UUID
+    code: str
+    name: str
+    org_type: str
+    gstin: str | None = None
+    city: str | None = None
+    state: str | None = None
+    is_active: bool
+    my_client_org_role: ClientOrgRole | None = None
+    total_cases: int = 0
+    active_cases: int = 0
+    active_folders: int = 0
+    pending_bulk_requests: int = 0
+    assigned_case_managers: list[ClientAssignedManagerBrief] = Field(default_factory=list)
+
+
+class ClientTeamMemberItem(BaseModel):
+    id: uuid.UUID
+    email: str | None = None
+    full_name: str
+    phone: str | None = None
+    staff_code: str | None = None
+    client_org_role: ClientOrgRole | None = None
+    status: UserStatus
+    last_login_at: datetime | None = None
+    created_at: datetime
+
+
+class ClientTeamListResponse(BaseModel):
+    org_id: uuid.UUID
+    org_code: str
+    org_name: str
+    items: list[ClientTeamMemberItem]
+    total: int
 
 def _clean_optional_str(v: str | None) -> str | None:
     if v is None:

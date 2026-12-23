@@ -46,6 +46,10 @@ def format_batch_code(year: int, seq: int) -> str:
     return f"IMP-{year}-{seq:04d}"
 
 
+def format_folder_code(year: int, seq: int) -> str:
+    return f"FLD-{year}-{seq:04d}"
+
+
 async def next_sequence_value(session: AsyncSession, sequence_key: str) -> int:
     result = await session.execute(_UPSERT_SEQ_SQL, {"sequence_key": sequence_key})
     return int(result.scalar_one())
@@ -90,3 +94,15 @@ async def next_batch_code(session: AsyncSession, year: int | None = None) -> str
     yr = year or current_year_ist()
     seq = await next_sequence_value(session, f"BATCH:{yr}")
     return format_batch_code(yr, seq)
+
+
+async def next_folder_code(session: AsyncSession, year: int | None = None) -> str:
+    yr = year or current_year_ist()
+    seq = await next_sequence_value(session, f"FOLDER:{yr}")
+    return format_folder_code(yr, seq)
+
+
+def next_folder_code_sync(session: Session, year: int | None = None) -> str:
+    yr = year or current_year_ist()
+    seq = next_sequence_value_sync(session, f"FOLDER:{yr}")
+    return format_folder_code(yr, seq)

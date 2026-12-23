@@ -57,6 +57,7 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     claimant_org_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),ForeignKey("client_orgs.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    client_org_role: Mapped[str | None] = mapped_column(String(24), nullable=True)
 
     scope: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[str] = mapped_column(
@@ -99,6 +100,11 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "client_org_role IS NULL OR client_org_role IN "
+            "('CLIENT_ADMIN','CLIENT_OPERATOR','CLIENT_VIEWER')",
+            name="valid_client_org_role",
+        ),
         CheckConstraint(
             f"scope IN ('{RoleScope.PLATFORM.value}','{RoleScope.CASE_PARTY.value}')",
             name="valid_scope",

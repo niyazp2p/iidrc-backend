@@ -1,424 +1,490 @@
-from __future__ import annotations
-
 import csv
 import io
 import uuid
-from datetime import datetime
-from typing import Literal
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditEvent, write_audit_log_async
 from app.core.database import get_db
-from app.core.exceptions import ConflictError, ValidationDomainError
 from app.core.rbac import (
     AuthenticatedPrincipal,
     RoleCode,
-    UserStatus,
+    extract_client_ip,
+    get_current_principal,
     require_any_permission,
     require_permission,
 )
-from app.core.time_utils import format_ist, sanitize_csv_cell, utcnow
+from app.core.time_utils import format_ist, now_ist
 from app.modules.admin_iam.models import Role, User, UserRole
-from app.modules.auth.dependencies import RequestMeta, get_request_meta
+from app.modules.arbitrators.models import (
+    ArbitratorAssignment,
+    ArbitratorAssignmentStatus,
+)
+from app.modules.case_imports import emails as import_emails
 from app.modules.cases.models import (
     AssignmentRole,
     Case,
     CaseManagerAssignment,
-    CaseParty,
     CaseStatus,
     CaseStatusHistory,
-    PartyRole,
 )
+from app.modules.jobs.models import BackgroundJob, JobStatus
+from app.modules.platform_users.models import ArbitratorProfile, EmpanelmentStatus
 from app.workers.celery_app import celery_app
 from app.workers.queues import QueueName
 
-router = APIRouter(prefix="/cases", tags=["Bulk Case Actions"])
+router = APIRouter(prefix="/cases", tags=["Cases Bulk Actions"])
 
-CSV_16_HEADERS: list[str] = [
-    "case_no",
-    "client_serial_no",
-    "loan_id",
-    "title",
-    "dispute_category",
-    "claim_amount_inr",
-    "currency",
-    "status",
-    "current_stage",
-    "is_sla_paused",
-    "claimant_parties",
-    "respondent_parties",
-    "primary_manager_staff_code",
-    "submitted_at_ist",
-    "registered_at_ist",
-    "created_at_ist",
-]
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_ACTIVE_ARB_STATUSES = (
+    ArbitratorAssignmentStatus.INVITED,
+    ArbitratorAssignmentStatus.ACCEPTED,
+)
+
+
+def _csv_safe(value: object) -> str:
+    if value is None:
+        return ""
+    s = str(value)
+    if s.startswith(_FORMULA_PREFIXES):
+        return "'" + s
+    return s
 
 
 class BulkAssignManagerRequest(BaseModel):
     case_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
-    case_manager_id: uuid.UUID
+    manager_id: uuid.UUID
     assignment_role: AssignmentRole = AssignmentRole.PRIMARY
-    reason: str = Field(..., min_length=3, max_length=1000)
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class BulkAssignArbitratorRequest(BaseModel):
+    case_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
+    arbitrator_user_id: uuid.UUID
+    expertise_matched: str | None = Field(default=None, max_length=100)
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
 class BulkStageAdvanceRequest(BaseModel):
     case_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
-    reason: str = Field(..., min_length=3, max_length=1000)
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
 class BulkNoticesRequest(BaseModel):
     case_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
-    template_code: str = Field(..., min_length=2, max_length=64)
-    channels: list[Literal["EMAIL", "SMS", "WHATSAPP"]] = Field(
-        default_factory=lambda: ["EMAIL"]
-    )
+    notice_type: str = Field(..., min_length=2, max_length=64)
+    template_code: str | None = Field(default=None, max_length=64)
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
-class BulkActionResultResponse(BaseModel):
-    requested_count: int
-    succeeded_count: int
-    skipped_count: int
-    errors: list[dict[str, str]] = Field(default_factory=list)
-    celery_task_id: str | None = None
-    message: str
-
-
-@router.get("/export/csv", summary="Export Cases (16-Field Formula-Safe CSV)")
+@router.get("/export/csv")
 async def export_cases_csv(
-    case_ids: list[uuid.UUID] | None = Query(default=None),
-    case_status: CaseStatus | None = Query(default=None, alias="status"),
-    claimant_org_id: uuid.UUID | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    bulk_folder_id: uuid.UUID | None = Query(default=None),
+    import_batch_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=2000, ge=1, le=10000),
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
         require_any_permission("cases:export:csv", "cases:read:all")
     ),
-) -> StreamingResponse:
-    filters = [Case.is_deleted.is_(False)]
-    if case_ids:
-        filters.append(Case.id.in_(case_ids))
-    if case_status is not None:
-        filters.append(Case.status == case_status.value)
-    if claimant_org_id is not None:
-        filters.append(Case.claimant_org_id == claimant_org_id)
-
-    if not (principal.is_super_admin or principal.has_permission("cases:read:all")):
-        if principal.has_any_role(RoleCode.CASE_MANAGER):
-            subq = select(CaseManagerAssignment.case_id).where(
-                CaseManagerAssignment.case_manager_id == principal.user_id,
-                CaseManagerAssignment.is_active.is_(True),
-            )
-            filters.append(Case.id.in_(subq))
-        elif principal.has_any_role(RoleCode.CLAIMANT):
-            if principal.claimant_org_id:
-                filters.append(Case.claimant_org_id == principal.claimant_org_id)
-            else:
-                filters.append(Case.created_by_id == principal.user_id)
-
-    cases = (
-        (await db.execute(select(Case).where(*filters).order_by(Case.created_at.desc())))
-        .scalars()
-        .all()
-    )
-    cids = [c.id for c in cases]
-
-    parties_by_case: dict[tuple[uuid.UUID, str], list[str]] = {}
-    if cids:
-        p_rows = (
-            await db.execute(
-                select(CaseParty.case_id, CaseParty.party_role, CaseParty.full_name).where(
-                    CaseParty.case_id.in_(cids)
-                )
-            )
-        ).all()
-        for cid, role, name in p_rows:
-            parties_by_case.setdefault((cid, role), []).append(name)
-
-    mgr_by_case: dict[uuid.UUID, str] = {}
-    if cids:
-        m_rows = (
-            await db.execute(
-                select(
-                    CaseManagerAssignment.case_id,
-                    CaseManagerAssignment.manager_staff_code_snapshot,
-                ).where(
-                    CaseManagerAssignment.case_id.in_(cids),
-                    CaseManagerAssignment.assignment_role == AssignmentRole.PRIMARY.value,
-                    CaseManagerAssignment.is_active.is_(True),
-                )
-            )
-        ).all()
-        for cid, code in m_rows:
-            mgr_by_case[cid] = code or ""
+) -> Response:
+    stmt = select(Case).where(Case.is_deleted.is_(False))
+    if status_filter:
+        stmt = stmt.where(Case.status == status_filter)
+    if bulk_folder_id is not None:
+        stmt = stmt.where(Case.bulk_folder_id == bulk_folder_id)
+    if import_batch_id is not None:
+        stmt = stmt.where(Case.import_batch_id == import_batch_id)
+    if principal.has_any_role(RoleCode.CLAIMANT) and not principal.is_super_admin:
+        if principal.claimant_org_id is None:
+            stmt = stmt.where(Case.id.is_(None))
+        else:
+            stmt = stmt.where(Case.claimant_org_id == principal.claimant_org_id)
+    stmt = stmt.order_by(Case.created_at.desc()).limit(limit)
+    cases = (await db.execute(stmt)).scalars().all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(CSV_16_HEADERS)
-
+    writer.writerow(
+        [
+            "case_id",
+            "case_no",
+            "client_serial_no",
+            "loan_id",
+            "title",
+            "dispute_category",
+            "status",
+            "current_stage",
+            "claim_amount",
+            "currency",
+            "seat_of_arbitration",
+            "language",
+            "claimant_org_id",
+            "bulk_folder_id",
+            "import_batch_id",
+            "created_at",
+        ]
+    )
     for c in cases:
-        claimants = "; ".join(parties_by_case.get((c.id, PartyRole.CLAIMANT.value), []))
-        respondents = "; ".join(parties_by_case.get((c.id, PartyRole.RESPONDENT.value), []))
         writer.writerow(
             [
-                sanitize_csv_cell(c.case_no or ""),
-                sanitize_csv_cell(c.client_serial_no or ""),
-                sanitize_csv_cell(c.loan_id or ""),
-                sanitize_csv_cell(c.title),
-                sanitize_csv_cell(c.dispute_category),
-                sanitize_csv_cell(c.claim_amount if c.claim_amount is not None else ""),
-                sanitize_csv_cell(c.currency),
-                sanitize_csv_cell(c.status),
-                sanitize_csv_cell(c.current_stage),
-                sanitize_csv_cell(c.is_sla_paused),
-                sanitize_csv_cell(claimants),
-                sanitize_csv_cell(respondents),
-                sanitize_csv_cell(mgr_by_case.get(c.id, "")),
-                sanitize_csv_cell(format_ist(c.submitted_at) if c.submitted_at else ""),
-                sanitize_csv_cell(format_ist(c.registered_at) if c.registered_at else ""),
-                sanitize_csv_cell(format_ist(c.created_at)),
+                _csv_safe(c.id),
+                _csv_safe(c.case_no),
+                _csv_safe(c.client_serial_no),
+                _csv_safe(c.loan_id),
+                _csv_safe(c.title),
+                _csv_safe(c.dispute_category),
+                _csv_safe(c.status),
+                _csv_safe(c.current_stage),
+                _csv_safe(c.claim_amount),
+                _csv_safe(c.currency),
+                _csv_safe(c.seat_of_arbitration),
+                _csv_safe(c.language),
+                _csv_safe(c.claimant_org_id),
+                _csv_safe(c.bulk_folder_id),
+                _csv_safe(c.import_batch_id),
+                _csv_safe(c.created_at.isoformat() if c.created_at else ""),
             ]
         )
 
-    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return StreamingResponse(
-        io.BytesIO(csv_bytes),
+    filename = f"iidrc_cases_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="iidrc_cases_{stamp}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
-@router.post(
-    "/bulk/assign-manager",
-    response_model=BulkActionResultResponse,
-    summary="Bulk Assign Case Manager",
-)
+@router.post("/bulk/assign-manager")
 async def bulk_assign_manager(
     payload: BulkAssignManagerRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(require_permission("cases:assign:manager")),
-    meta: RequestMeta = Depends(get_request_meta),
-) -> BulkActionResultResponse:
-    cm = (
-        await db.execute(
-            select(User)
-            .join(UserRole, UserRole.user_id == User.id)
-            .join(Role, Role.id == UserRole.role_id)
-            .where(
-                User.id == payload.case_manager_id,
-                User.status == UserStatus.ACTIVE.value,
-                Role.code == RoleCode.CASE_MANAGER.value,
-            )
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if cm is None:
-        raise ValidationDomainError("Target user must be an active Case Manager.")
+) -> dict:
+    manager = await db.get(User, payload.manager_id)
+    if manager is None:
+        raise HTTPException(status_code=404, detail="Target case manager not found.")
 
-    now = utcnow()
-    reason = payload.reason.strip()
-    succeeded = 0
-    errors: list[dict[str, str]] = []
+    ip = extract_client_ip(request)
+    now = datetime.now(timezone.utc)
+    updated: list[str] = []
+    skipped: list[dict] = []
 
-    for cid in dict.fromkeys(payload.case_ids):
-        case = (
-            await db.execute(
-                select(Case).where(Case.id == cid, Case.is_deleted.is_(False)).with_for_update()
-            )
-        ).scalar_one_or_none()
-        if case is None or case.is_archived or case.status not in {
-            CaseStatus.REGISTERED.value,
-            CaseStatus.PAUSED.value,
-        }:
-            errors.append({"case_id": str(cid), "reason": "Case ineligible or archived."})
+    for cid in payload.case_ids:
+        case = await db.get(Case, cid)
+        if case is None or case.is_deleted:
+            skipped.append({"case_id": str(cid), "reason": "Case not found"})
+            continue
+        if case.status not in (CaseStatus.REGISTERED.value, CaseStatus.PAUSED.value):
+            skipped.append({"case_id": str(cid), "reason": f"Invalid status {case.status}"})
             continue
 
-        dup = (
-            await db.execute(
-                select(CaseManagerAssignment.id).where(
-                    CaseManagerAssignment.case_id == cid,
-                    CaseManagerAssignment.is_active.is_(True),
-                    CaseManagerAssignment.assignment_role == payload.assignment_role.value,
+        existing = (
+            (
+                await db.execute(
+                    select(CaseManagerAssignment).where(
+                        CaseManagerAssignment.case_id == cid,
+                        CaseManagerAssignment.is_active.is_(True),
+                    )
                 )
             )
-        ).scalar_one_or_none()
-        if dup is not None:
-            errors.append(
-                {
-                    "case_id": str(cid),
-                    "reason": f"Active {payload.assignment_role.value} assignment already exists.",
-                }
-            )
-            continue
+            .scalars()
+            .all()
+        )
+        for row in existing:
+            if (
+                row.assignment_role == payload.assignment_role.value
+                or row.case_manager_id == payload.manager_id
+            ):
+                row.is_active = False
+                row.unassigned_at = now
+                row.unassigned_by_id = principal.user_id
+                row.unassign_reason = payload.reason
 
         db.add(
             CaseManagerAssignment(
                 case_id=cid,
-                case_manager_id=cm.id,
+                case_manager_id=payload.manager_id,
                 assignment_role=payload.assignment_role.value,
                 is_active=True,
-                manager_staff_code_snapshot=cm.staff_code,
+                manager_staff_code_snapshot=manager.staff_code,
                 assigned_by_id=principal.user_id,
                 assigned_at=now,
-                reason=reason,
+                reason=payload.reason,
             )
         )
-        succeeded += 1
+        await write_audit_log_async(
+            db,
+            AuditEvent(
+                entity_type="case",
+                entity_id=str(cid),
+                action="CASE_MANAGER_ASSIGNED_BULK",
+                actor_id=principal.user_id,
+                actor_staff_code_snapshot=principal.staff_code,
+                new_value={
+                    "manager_id": str(payload.manager_id),
+                    "role": payload.assignment_role.value,
+                },
+                reason=payload.reason,
+                ip_address=ip,
+            ),
+        )
+        updated.append(str(cid))
 
-    await write_audit_log_async(
-        db,
-        AuditEvent(
-            entity_type="CASE",
-            entity_id="BULK",
-            action="CASE_BULK_MANAGER_ASSIGNED",
-            actor_id=principal.user_id,
-            actor_staff_code_snapshot=principal.staff_code,
-            actor_role_snapshot=principal.primary_role,
-            reason=reason,
-            new_value={
-                "manager_staff_code": cm.staff_code,
-                "role": payload.assignment_role.value,
-                "succeeded": succeeded,
-                "failed": len(errors),
-            },
-            ip_address=meta.ip_address,
-            user_agent=meta.user_agent,
-        ),
-    )
     await db.commit()
-
-    return BulkActionResultResponse(
-        requested_count=len(payload.case_ids),
-        succeeded_count=succeeded,
-        skipped_count=len(errors),
-        errors=errors,
-        message=f"Assigned {succeeded} case(s) to {cm.staff_code or cm.full_name}.",
-    )
+    return {
+        "updated_count": len(updated),
+        "skipped_count": len(skipped),
+        "updated_case_ids": updated,
+        "skipped": skipped,
+    }
 
 
-@router.post(
-    "/bulk/stage-advance",
-    response_model=BulkActionResultResponse,
-    summary="Bulk Advance Eligible Case Stages",
-)
-async def bulk_stage_advance(
-    payload: BulkStageAdvanceRequest,
+@router.post("/bulk/assign-arbitrator")
+async def bulk_assign_arbitrator(
+    payload: BulkAssignArbitratorRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    principal: AuthenticatedPrincipal = Depends(require_permission("workflow:stage:progress")),
-    meta: RequestMeta = Depends(get_request_meta),
-) -> BulkActionResultResponse:
-    reason = payload.reason.strip()
-    succeeded = 0
-    errors: list[dict[str, str]] = []
+    principal: AuthenticatedPrincipal = Depends(require_permission("cases:assign:arbitrator")),
+) -> dict:
+    arb_user = await db.get(User, payload.arbitrator_user_id)
+    if arb_user is None or arb_user.status != "ACTIVE":
+        raise HTTPException(status_code=404, detail="Target arbitrator user not found or inactive.")
 
-    for cid in dict.fromkeys(payload.case_ids):
+    roles = set(
+        (
+            await db.execute(
+                select(Role.code)
+                .join(UserRole, UserRole.role_id == Role.id)
+                .where(UserRole.user_id == arb_user.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if RoleCode.ARBITRATOR.value not in roles:
+        raise HTTPException(status_code=422, detail="Target user does not hold ARBITRATOR role.")
+
+    profile = (
+        await db.execute(
+            select(ArbitratorProfile).where(ArbitratorProfile.user_id == arb_user.id)
+        )
+    ).scalar_one_or_none()
+    if profile is not None and (
+        not profile.is_active
+        or profile.empanelment_status != EmpanelmentStatus.ACTIVE.value
+    ):
+        raise HTTPException(
+            status_code=422, detail="Target arbitrator is not actively empanelled."
+        )
+
+    ip = extract_client_ip(request)
+    invited_ids: list[str] = []
+    skipped: list[dict] = []
+
+    for cid in payload.case_ids:
         case = (
             await db.execute(
-                select(Case).where(Case.id == cid, Case.is_deleted.is_(False)).with_for_update()
+                select(Case).where(Case.id == cid).with_for_update()
             )
         ).scalar_one_or_none()
-        if case is None:
-            errors.append({"case_id": str(cid), "reason": "Case not found."})
+        if case is None or case.is_deleted:
+            skipped.append({"case_id": str(cid), "reason": "Case not found"})
             continue
-        if case.is_archived or case.is_sla_paused or case.status != CaseStatus.REGISTERED.value:
-            errors.append({"case_id": str(cid), "reason": "Case not active/eligible."})
+        if case.status not in (CaseStatus.REGISTERED.value, CaseStatus.PAUSED.value):
+            skipped.append({"case_id": str(cid), "reason": f"Invalid status {case.status}"})
+            continue
+
+        existing_arb = (
+            await db.execute(
+                select(ArbitratorAssignment.id).where(
+                    ArbitratorAssignment.case_id == cid,
+                    ArbitratorAssignment.status.in_(_ACTIVE_ARB_STATUSES),
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_arb is not None:
+            skipped.append(
+                {"case_id": str(cid), "reason": "Active or pending arbitrator already assigned"}
+            )
+            continue
+
+        assignment = ArbitratorAssignment(
+            case_id=cid,
+            arbitrator_user_id=arb_user.id,
+            expertise_matched=payload.expertise_matched,
+            status=ArbitratorAssignmentStatus.INVITED,
+            vault_unlocked=False,
+            invited_by_id=principal.user_id,
+            reason=payload.reason,
+        )
+        db.add(assignment)
+        await write_audit_log_async(
+            db,
+            AuditEvent(
+                entity_type="arbitrator_assignment",
+                entity_id=str(cid),
+                action="ARBITRATOR_INVITED_BULK",
+                actor_id=principal.user_id,
+                actor_staff_code_snapshot=principal.staff_code,
+                new_value={
+                    "case_id": str(cid),
+                    "arbitrator_user_id": str(arb_user.id),
+                    "expertise_matched": payload.expertise_matched,
+                    "vault_unlocked": False,
+                },
+                reason=payload.reason,
+                ip_address=ip,
+            ),
+        )
+        invited_ids.append(str(cid))
+
+    await db.commit()
+
+    if invited_ids and arb_user.email:
+        import_emails.enqueue_bulk_folder_assigned_email(
+            to_email=arb_user.email,
+            recipient_name=arb_user.full_name,
+            recipient_role="ARBITRATOR",
+            folder_code="BULK-CASES",
+            folder_name=f"{len(invited_ids)} Selected Case(s)",
+            org_name="IIDRC ODR Registry",
+            case_count=len(invited_ids),
+            assigned_at_ist=format_ist(now_ist()),
+            folder_id=invited_ids[0],
+            reason=payload.reason,
+            requires_sec12=True,
+        )
+
+    return {
+        "invited_count": len(invited_ids),
+        "skipped_count": len(skipped),
+        "invited_case_ids": invited_ids,
+        "skipped": skipped,
+    }
+
+
+@router.post("/bulk/stage-advance")
+async def bulk_stage_advance(
+    payload: BulkStageAdvanceRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_permission("workflow:stage:progress")),
+) -> dict:
+    ip = extract_client_ip(request)
+    advanced: list[str] = []
+    skipped: list[dict] = []
+
+    for cid in payload.case_ids:
+        case = await db.get(Case, cid)
+        if case is None or case.is_deleted:
+            skipped.append({"case_id": str(cid), "reason": "Case not found"})
+            continue
+        if case.status != CaseStatus.REGISTERED.value:
+            skipped.append({"case_id": str(cid), "reason": f"Status {case.status}"})
             continue
         if case.current_stage >= 11:
-            errors.append({"case_id": str(cid), "reason": "Already at final stage 11."})
+            skipped.append({"case_id": str(cid), "reason": "Already at final stage 11"})
             continue
 
-        prev_stage = case.current_stage
-        case.current_stage = prev_stage + 1
+        old_stage = case.current_stage
+        case.current_stage = old_stage + 1
         db.add(
             CaseStatusHistory(
-                case_id=case.id,
+                case_id=cid,
                 from_status=case.status,
                 to_status=case.status,
-                changed_by_id=principal.user_id,
+                actor_id=principal.user_id,
                 actor_staff_code_snapshot=principal.staff_code,
-                reason=f"Bulk stage advance {prev_stage}->{case.current_stage}: {reason}",
+                reason=f"Bulk stage {old_stage}->{case.current_stage}: {payload.reason}",
             )
         )
-        succeeded += 1
+        await write_audit_log_async(
+            db,
+            AuditEvent(
+                entity_type="case",
+                entity_id=str(cid),
+                action="CASE_STAGE_ADVANCED_BULK",
+                actor_id=principal.user_id,
+                actor_staff_code_snapshot=principal.staff_code,
+                old_value={"current_stage": old_stage},
+                new_value={"current_stage": case.current_stage},
+                reason=payload.reason,
+                ip_address=ip,
+            ),
+        )
+        advanced.append(str(cid))
 
-    await write_audit_log_async(
-        db,
-        AuditEvent(
-            entity_type="CASE",
-            entity_id="BULK",
-            action="CASE_BULK_STAGE_ADVANCED",
-            actor_id=principal.user_id,
-            actor_staff_code_snapshot=principal.staff_code,
-            actor_role_snapshot=principal.primary_role,
-            reason=reason,
-            new_value={"succeeded": succeeded, "failed": len(errors)},
-            ip_address=meta.ip_address,
-            user_agent=meta.user_agent,
-        ),
-    )
     await db.commit()
-
-    return BulkActionResultResponse(
-        requested_count=len(payload.case_ids),
-        succeeded_count=succeeded,
-        skipped_count=len(errors),
-        errors=errors,
-        message=f"Advanced stage on {succeeded} case(s).",
-    )
+    return {
+        "advanced_count": len(advanced),
+        "skipped_count": len(skipped),
+        "advanced_case_ids": advanced,
+        "skipped": skipped,
+    }
 
 
-@router.post(
-    "/bulk/notices",
-    response_model=BulkActionResultResponse,
-    summary="Bulk Dispatch Notices",
-)
+@router.post("/bulk/notices")
 async def bulk_dispatch_notices(
     payload: BulkNoticesRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(require_permission("notices:bulk:send")),
-    meta: RequestMeta = Depends(get_request_meta),
-) -> BulkActionResultResponse:
-    unique_ids = [str(i) for i in dict.fromkeys(payload.case_ids)]
-    if not unique_ids:
-        raise ConflictError("No case IDs supplied.")
+) -> dict:
+    task_id = str(uuid.uuid4())
+    job = BackgroundJob(
+        celery_task_id=task_id,
+        idempotency_key=f"BULK_NOTICES:{principal.user_id}:{task_id}",
+        job_type="BULK_NOTICES",
+        queue_name=QueueName.EMAILS.value,
+        entity_type="cases_bulk",
+        entity_id=str(len(payload.case_ids)),
+        triggered_by_id=principal.user_id,
+        status=JobStatus.QUEUED.value,
+    )
+    db.add(job)
+    await db.flush()
 
     await write_audit_log_async(
         db,
         AuditEvent(
-            entity_type="CASE",
-            entity_id="BULK",
-            action="CASE_BULK_NOTICES_QUEUED",
+            entity_type="cases_bulk",
+            entity_id=task_id,
+            action="BULK_NOTICES_QUEUED",
             actor_id=principal.user_id,
             actor_staff_code_snapshot=principal.staff_code,
-            actor_role_snapshot=principal.primary_role,
             new_value={
-                "case_count": len(unique_ids),
+                "count": len(payload.case_ids),
+                "notice_type": payload.notice_type,
                 "template_code": payload.template_code,
-                "channels": payload.channels,
             },
-            ip_address=meta.ip_address,
-            user_agent=meta.user_agent,
+            reason=payload.reason,
+            ip_address=extract_client_ip(request),
         ),
     )
     await db.commit()
 
-    async_res = celery_app.send_task(
+    celery_app.send_task(
         "notices.bulk_dispatch",
         kwargs={
-            "case_ids": unique_ids,
+            "case_ids": [str(c) for c in payload.case_ids],
+            "notice_type": payload.notice_type,
             "template_code": payload.template_code,
-            "channels": payload.channels,
+            "reason": payload.reason,
+            "actor_id": str(principal.user_id),
+            "job_id": str(job.id),
         },
         queue=QueueName.EMAILS.value,
+        task_id=task_id,
     )
-    return BulkActionResultResponse(
-        requested_count=len(unique_ids),
-        succeeded_count=len(unique_ids),
-        skipped_count=0,
-        celery_task_id=str(async_res.id),
-        message=f"Bulk notice '{payload.template_code}' queued for {len(unique_ids)} case(s).",
-    )
+    return {
+        "queued_count": len(payload.case_ids),
+        "job_id": str(job.id),
+        "celery_task_id": task_id,
+        "status": "QUEUED",
+    }

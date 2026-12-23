@@ -79,6 +79,13 @@ class Case(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # FK to case_import_batches.id will be attached in Phase 5
     import_batch_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
+        ForeignKey("case_import_batches.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    bulk_folder_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("bulk_case_folders.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )

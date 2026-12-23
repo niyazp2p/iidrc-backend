@@ -184,3 +184,44 @@ def enqueue_role_promoted_email(
             f"Failed to enqueue role promoted email new_staff_code={new_staff_code}: {exc}"
         )
         return None
+
+
+def enqueue_client_welcome_email(
+    *,
+    to_email: str,
+    full_name: str,
+    org_name: str,
+    org_code: str,
+    client_org_role: str,
+    staff_code: str,
+    temp_password: str,
+    reference_id: str | None = None,
+) -> str | None:
+    base_url = _frontend_base()
+    role_label = client_org_role.replace("_", " ").title()
+    try:
+        res = send_templated_email.delay(
+            to_emails=[to_email],
+            subject=f"{_brand_prefix()} — Client Portal Access ({org_code})",
+            template_name="client_welcome.html",
+            context={
+                "badge_label": "Client Portal Onboarding",
+                "full_name": full_name,
+                "org_name": org_name,
+                "org_code": org_code,
+                "client_org_role": client_org_role,
+                "client_org_role_label": role_label,
+                "staff_code": staff_code,
+                "email": to_email,
+                "temp_password": temp_password,
+                "login_url": f"{base_url}/login",
+            },
+            reply_to=_reply_to(),
+            reference_id=reference_id,
+        )
+        return str(res.id)
+    except Exception as exc:
+        logger.warning(
+            f"Failed to enqueue client welcome email org_code={org_code} staff_code={staff_code}: {exc}"
+        )
+        return None

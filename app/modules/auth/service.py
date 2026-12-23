@@ -73,6 +73,7 @@ from app.modules.auth.schemas import (
     ResetPasswordRequest,
     TokenResponse,
 )
+from app.modules.platform_users.models import ClientOrg
 
 MAX_FAILED_LOGIN_ATTEMPTS: int = int(getattr(settings, "MAX_FAILED_LOGIN_ATTEMPTS", 5))
 ACCOUNT_LOCKOUT_MINUTES: int = int(getattr(settings, "ACCOUNT_LOCKOUT_MINUTES", 15))
@@ -213,6 +214,22 @@ async def _issue_session_tokens(
         refresh_jti,
     )
 
+async def _get_client_org_meta(
+    db: AsyncSession, claimant_org_id: uuid.UUID | None
+) -> tuple[bool, str | None, str | None]:
+    """Returns (is_active, name, code). Fails closed if org row is missing."""
+    if claimant_org_id is None:
+        return True, None, None
+    row = (
+        await db.execute(
+            select(ClientOrg.is_active, ClientOrg.name, ClientOrg.code).where(
+                ClientOrg.id == claimant_org_id
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return False, None, None
+    return bool(row[0]), row[1], row[2]
 
 # ---------------------------------------------------------------------------
 # 1. Authentication

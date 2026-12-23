@@ -37,11 +37,6 @@ def _dispatch_email(dispatch: service.CaseEmailDispatch | None) -> None:
         emails.enqueue_case_status_update_email(**dispatch.kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Cases (Intake, List, Detail, Update, Submit)
-# ---------------------------------------------------------------------------
-
-
 @router.post(
     "/cases/drafts",
     response_model=CaseDetailResponse,
@@ -90,6 +85,8 @@ async def list_cases(
     dispute_category: str | None = Query(default=None, max_length=80),
     claimant_org_id: uuid.UUID | None = Query(default=None),
     assigned_manager_id: uuid.UUID | None = Query(default=None),
+    bulk_folder_id: uuid.UUID | None = Query(default=None),
+    import_batch_id: uuid.UUID | None = Query(default=None),
     stage: int | None = Query(default=None, ge=0, le=11),
     is_paused: bool | None = Query(default=None),
     is_archived: bool | None = Query(default=None),
@@ -111,6 +108,8 @@ async def list_cases(
         dispute_category=dispute_category,
         claimant_org_id=claimant_org_id,
         assigned_manager_id=assigned_manager_id,
+        bulk_folder_id=bulk_folder_id,
+        import_batch_id=import_batch_id,
         stage=stage,
         is_paused=is_paused,
         is_archived=is_archived,
@@ -122,7 +121,6 @@ async def list_cases(
     )
 
 
-# Declared before /{case_id} so 'review-queue' is not parsed as a UUID
 @router.get(
     "/cases/review-queue",
     response_model=CaseListResponse,
@@ -193,11 +191,6 @@ async def submit_case(
     meta: RequestMeta = Depends(get_request_meta),
 ) -> CaseDetailResponse:
     return await service.submit_case(db, principal=principal, case_id=case_id, meta=meta)
-
-
-# ---------------------------------------------------------------------------
-# Case Review
-# ---------------------------------------------------------------------------
 
 
 @router.post(
@@ -285,11 +278,6 @@ async def reject_case_review(
     )
     _dispatch_email(dispatch)
     return resp
-
-
-# ---------------------------------------------------------------------------
-# Case Allocation
-# ---------------------------------------------------------------------------
 
 
 @router.post(
@@ -383,11 +371,6 @@ async def get_assignment_history(
     ),
 ) -> list[CaseAssignmentResponse]:
     return await service.get_assignment_history(db, case_id=case_id)
-
-
-# ---------------------------------------------------------------------------
-# Case Lifecycle
-# ---------------------------------------------------------------------------
 
 
 @router.post(

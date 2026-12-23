@@ -24,6 +24,9 @@ class AuthUserSummary(BaseModel):
     roles: list[str]
     must_change_password: bool = False
     claimant_org_id: uuid.UUID | None = None
+    client_org_role: str | None = None
+    client_org_name: str | None = None
+    client_org_code: str | None = None
     loan_id: str | None = None
 
 
@@ -116,6 +119,10 @@ class MeResponse(BaseModel):
     status: UserStatus
     must_change_password: bool = False
     claimant_org_id: uuid.UUID | None = None
+    client_org_role: str | None = None
+    client_org_name: str | None = None
+    client_org_code: str | None = None
+    client_org_is_active: bool = True
     loan_id: str | None = None
     roles: list[str]
     permissions: list[str]

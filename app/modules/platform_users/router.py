@@ -8,6 +8,7 @@ from app.core.rbac import (
     AuthenticatedPrincipal,
     UserStatus,
     require_any_permission,
+    require_client_permission,
     require_permission,
 )
 from app.modules.auth import emails
@@ -22,19 +23,19 @@ from app.modules.platform_users.schemas import (
     ArbitratorUpdateRequest,
     ClaimantOrgUserAttachRequest,
     ClaimantOrgUserAttachResponse,
+    ClaimantOrgUserUpdateRequest,
+    ClaimantOrgUserUpdateResponse,
     ClientOrgCreateRequest,
     ClientOrgDetailResponse,
     ClientOrgListResponse,
     ClientOrgUpdateRequest,
+    ClientSelfOrgResponse,
+    ClientTeamListResponse,
     RespondentListResponse,
 )
 
 router = APIRouter(prefix="/admin/platform-users", tags=["Platform Users"])
-
-
-# ---------------------------------------------------------------------------
-# Claimant Organizations
-# ---------------------------------------------------------------------------
+client_router = APIRouter(prefix="/client/me", tags=["Client Portal"])
 
 
 @router.post(
@@ -121,13 +122,31 @@ async def attach_or_provision_claimant_user(
         db, principal=principal, org_id=org_id, payload=payload, meta=meta
     )
     if dispatch is not None:
-        resp.email_queued = emails.enqueue_staff_welcome_email(**dispatch.kwargs) is not None
+        resp.email_queued = emails.enqueue_client_welcome_email(**dispatch.kwargs) is not None
     return resp
 
 
-# ---------------------------------------------------------------------------
-# Arbitrators
-# ---------------------------------------------------------------------------
+@router.patch(
+    "/claimant-orgs/{org_id}/users/{user_id}",
+    response_model=ClaimantOrgUserUpdateResponse,
+    summary="Update Role, Status, or Unlink Claimant Org User",
+)
+async def update_claimant_org_user(
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    payload: ClaimantOrgUserUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_permission("users:claimants:manage")),
+    meta: RequestMeta = Depends(get_request_meta),
+) -> ClaimantOrgUserUpdateResponse:
+    return await service.update_claimant_org_user(
+        db,
+        principal=principal,
+        org_id=org_id,
+        user_id=user_id,
+        payload=payload,
+        meta=meta,
+    )
 
 
 @router.post(
@@ -206,11 +225,6 @@ async def update_arbitrator(
     )
 
 
-# ---------------------------------------------------------------------------
-# Respondents (Read-Only Borrower Directory)
-# ---------------------------------------------------------------------------
-
-
 @router.get(
     "/respondents",
     response_model=RespondentListResponse,
@@ -229,3 +243,27 @@ async def list_respondents(
     return await service.list_respondents(
         db, search=search, status=user_status, limit=limit, offset=offset
     )
+
+
+@client_router.get(
+    "/org",
+    response_model=ClientSelfOrgResponse,
+    summary="Get Own Organization Profile & Assigned Case Managers",
+)
+async def get_client_self_org(
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_client_permission("client:org:read")),
+) -> ClientSelfOrgResponse:
+    return await service.get_client_self_org(db, principal=principal)
+
+
+@client_router.get(
+    "/team",
+    response_model=ClientTeamListResponse,
+    summary="List Own Organization Team (CLIENT_ADMIN)",
+)
+async def list_client_self_team(
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_client_permission("client:team:read")),
+) -> ClientTeamListResponse:
+    return await service.list_client_self_team(db, principal=principal)

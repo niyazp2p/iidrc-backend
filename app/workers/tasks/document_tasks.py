@@ -1,4 +1,3 @@
-import uuid
 from pathlib import PurePosixPath
 import re
 from typing import Any
@@ -14,7 +13,7 @@ logger = get_logger("app.workers.documents")
 MAX_ZIP_ENTRIES = 1500
 MAX_ZIP_EXPANDED_BYTES = 600 * 1024 * 1024  # 600 MB expansion cap for 200 MB uploads
 MAX_ZIP_COMPRESSION_RATIO = 25.0
-_LOAN_ID_PATTERN = re.compile(r"^([A-Za-z0-9-]+?)(?:_(?:SOA|AGREEMENT|DOC|EVIDENCE|STAGE\d+|S\d+)(?:_.*)?)?$", re.IGNORECASE)
+_LOAN_ID_PATTERN = re.compile(r"^([A-Za-z0-9-]+?)(?:[_-].*)?$")
 
 
 def is_safe_zip_member(member_name: str) -> bool:
@@ -49,7 +48,8 @@ def process_bulk_zip(
     self: BaseIIDRCTask,
     *,
     batch_id: str,
-    zip_path: str,
+    zip_path: str | None = None,
+    mode: str = "pre_confirm",
     **meta: Any,
 ) -> dict[str, Any]:
     task_id = getattr(self.request, "id", None)
@@ -66,6 +66,7 @@ def process_bulk_zip(
             return process_bulk_zip_sync(
                 batch_id=batch_id,
                 zip_path=zip_path,
+                mode=mode,
                 job_id=task_id,
             )
         except ImportError:
@@ -93,48 +94,18 @@ def verify_case_vault(
     case_id: str,
     **meta: Any,
 ) -> dict[str, Any]:
-    logger.info(f"[SCAFFOLD] SHA-256 Vault verify for case {case_id} (wired in Phase 6).")
-    return {"status": "scaffold", "case_id": case_id}
+    task_id = getattr(self.request, "id", None)
+    lock_key = f"vault_verify:{case_id}"
 
-@celery_app.task(
-    bind=True,
-    base=BaseIIDRCTask,
-    name="documents.verify_case_vault",
-    job_type="VAULT_INTEGRITY_VERIFY",
-    queue_name=QueueName.DOCUMENTS.value,
-    max_retries=2,
-    soft_time_limit=300,
-    time_limit=360,
-)
-def verify_case_vault(self: BaseIIDRCTask, *, case_id: str, **meta) -> dict:
-    from sqlalchemy import select
-    from app.core.cloudinary_storage import verify_asset_integrity_sync
-    from app.core.database import get_sync_db
-    from app.modules.vault.models import CaseDocument
+    with sync_distributed_lock(lock_key, ttl_seconds=360) as acquired:
+        if not acquired:
+            return {"status": "skipped_locked", "case_id": case_id}
+        try:
+            from app.modules.vault.service import verify_case_vault_sync
 
-    cid = uuid.UUID(case_id)
-    verified = 0
-    mismatched: list[str] = []
-
-    with get_sync_db() as session:
-        docs = session.execute(
-            select(CaseDocument).where(CaseDocument.case_id == cid)
-        ).scalars().all()
-        for doc in docs:
-            valid, _, _ = verify_asset_integrity_sync(
-                public_id=doc.cloudinary_public_id,
-                expected_sha256=doc.sha256_hash,
-                resource_type="raw",
-                delivery_type="authenticated",
-            )
-            verified += 1
-            if not valid:
-                mismatched.append(str(doc.id))
-
-    return {
-        "status": "partial" if mismatched else "completed",
-        "partial": bool(mismatched),
-        "case_id": case_id,
-        "verified_count": verified,
-        "mismatched_doc_ids": mismatched,
-    }
+            return verify_case_vault_sync(case_id=case_id, job_id=task_id)
+        except ImportError:
+            logger.info(f"[SCAFFOLD] verify_case_vault_sync not yet wired for case {case_id}.")
+            return {"status": "scaffold", "case_id": case_id}
+        except TRANSIENT_EXCEPTIONS as exc:
+            raise self.retry(exc=exc, countdown=20 * (2 ** self.request.retries))
