@@ -4,8 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
-from app.core.rbac import RoleScope, UserStatus
-from app.core.rbac import ClientOrgRole, UserStatus
+from app.core.rbac import ClientOrgRole, RoleScope, UserStatus
 from app.modules.platform_users.models import ClientOrgType, EmpanelmentStatus
 
 _PHONE_PATTERN = re.compile(r"^[+\d][\d\s\-()]{6,31}$")
@@ -18,6 +17,32 @@ _ALLOWED_CLIENT_USER_STATUSES = {
     UserStatus.INACTIVE,
     UserStatus.SUSPENDED,
 }
+
+
+def _clean_optional_str(v: str | None) -> str | None:
+    if v is None:
+        return None
+    cleaned = v.strip()
+    return cleaned if cleaned else None
+
+
+def _clean_optional_phone(v: str | None) -> str | None:
+    cleaned = _clean_optional_str(v)
+    if cleaned is None:
+        return None
+    if not _PHONE_PATTERN.match(cleaned):
+        raise ValueError("Invalid phone number format.")
+    return cleaned
+
+
+def _clean_tag_list(v: list[str]) -> list[str]:
+    return list(dict.fromkeys(item.strip() for item in v if item and item.strip()))
+
+
+# ---------------------------------------------------------------------------
+# Claimant Org User Updates & Self-Service Client Portal
+# ---------------------------------------------------------------------------
+
 
 class ClaimantOrgUserUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -97,25 +122,6 @@ class ClientTeamListResponse(BaseModel):
     org_name: str
     items: list[ClientTeamMemberItem]
     total: int
-
-def _clean_optional_str(v: str | None) -> str | None:
-    if v is None:
-        return None
-    cleaned = v.strip()
-    return cleaned if cleaned else None
-
-
-def _clean_optional_phone(v: str | None) -> str | None:
-    cleaned = _clean_optional_str(v)
-    if cleaned is None:
-        return None
-    if not _PHONE_PATTERN.match(cleaned):
-        raise ValueError("Invalid phone number format.")
-    return cleaned
-
-
-def _clean_tag_list(v: list[str]) -> list[str]:
-    return list(dict.fromkeys(item.strip() for item in v if item and item.strip()))
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +269,7 @@ class ClientOrgUserBrief(BaseModel):
     full_name: str
     phone: str | None = None
     staff_code: str | None = None
+    client_org_role: ClientOrgRole | None = None
     status: UserStatus
     last_login_at: datetime | None = None
     created_at: datetime
@@ -314,6 +321,7 @@ class ClaimantOrgUserAttachRequest(BaseModel):
     full_name: str | None = Field(default=None, min_length=2, max_length=160)
     phone: str | None = Field(default=None, max_length=32)
     password: str | None = Field(default=None, min_length=10, max_length=128)
+    client_org_role: ClientOrgRole = ClientOrgRole.CLIENT_ADMIN
 
     @field_validator("phone")
     @classmethod
@@ -337,6 +345,7 @@ class ClaimantOrgUserAttachResponse(BaseModel):
     email: str | None = None
     full_name: str
     staff_code: str | None = None
+    client_org_role: ClientOrgRole | None = None
     scope: RoleScope
     status: UserStatus
     roles: list[str]

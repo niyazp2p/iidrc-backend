@@ -9,16 +9,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import AuditEvent, write_audit_log_async
 from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
 from app.core.id_generator import next_staff_code
-from app.core.rbac import AuthenticatedPrincipal, RoleCode, RoleScope, UserStatus
+from app.core.rbac import (
+    AuthenticatedPrincipal,
+    ClientOrgRole,
+    RoleCode,
+    RoleScope,
+    UserStatus,
+)
 from app.core.security import generate_temporary_password, get_password_hash
+from app.core.time_utils import utcnow
 from app.modules.admin_iam.models import Role, User, UserRole
 from app.modules.auth.dependencies import (
     RequestMeta,
     is_debug_delivery_enabled,
     load_user_role_codes,
+    revoke_all_user_refresh_tokens,
     validate_new_password_or_raise,
 )
-from app.modules.cases.models import Case, CaseParty
+from app.modules.cases.models import Case, CaseManagerAssignment, CaseParty
 from app.modules.platform_users.models import (
     ArbitratorProfile,
     ClientOrg,
@@ -34,12 +42,18 @@ from app.modules.platform_users.schemas import (
     ArbitratorUpdateRequest,
     ClaimantOrgUserAttachRequest,
     ClaimantOrgUserAttachResponse,
+    ClaimantOrgUserUpdateRequest,
+    ClaimantOrgUserUpdateResponse,
+    ClientAssignedManagerBrief,
     ClientOrgCreateRequest,
     ClientOrgDetailResponse,
     ClientOrgItem,
     ClientOrgListResponse,
     ClientOrgUpdateRequest,
     ClientOrgUserBrief,
+    ClientSelfOrgResponse,
+    ClientTeamListResponse,
+    ClientTeamMemberItem,
     RespondentDirectoryItem,
     RespondentListResponse,
 )
@@ -321,6 +335,9 @@ async def get_claimant_org_detail(
                 full_name=u.full_name,
                 phone=u.phone,
                 staff_code=u.staff_code,
+                client_org_role=(
+                    ClientOrgRole(u.client_org_role) if u.client_org_role else None
+                ),
                 status=UserStatus(u.status),
                 last_login_at=u.last_login_at,
                 created_at=u.created_at,
@@ -441,6 +458,7 @@ async def attach_or_provision_claimant_user(
             )
 
         user.claimant_org_id = org.id
+        user.client_org_role = payload.client_org_role.value
         await write_audit_log_async(
             db,
             AuditEvent(
@@ -450,7 +468,12 @@ async def attach_or_provision_claimant_user(
                 actor_id=principal.user_id,
                 actor_staff_code_snapshot=principal.staff_code,
                 actor_role_snapshot=principal.primary_role,
-                new_value={"user_id": str(user.id), "email": user.email, "org_code": org.code},
+                new_value={
+                    "user_id": str(user.id),
+                    "email": user.email,
+                    "org_code": org.code,
+                    "client_org_role": user.client_org_role,
+                },
                 ip_address=meta.ip_address,
                 user_agent=meta.user_agent,
             ),
@@ -463,6 +486,9 @@ async def attach_or_provision_claimant_user(
                 email=user.email,
                 full_name=user.full_name,
                 staff_code=user.staff_code,
+                client_org_role=(
+                    ClientOrgRole(user.client_org_role) if user.client_org_role else None
+                ),
                 scope=RoleScope(user.scope),
                 status=UserStatus(user.status),
                 roles=roles,
@@ -500,6 +526,7 @@ async def attach_or_provision_claimant_user(
         password_hash=get_password_hash(temp_password),
         staff_code=staff_code,
         claimant_org_id=org.id,
+        client_org_role=payload.client_org_role.value,
         scope=RoleScope.CASE_PARTY.value,
         status=UserStatus.ACTIVE.value,
         token_version=1,
@@ -528,6 +555,7 @@ async def attach_or_provision_claimant_user(
                 "email": email,
                 "staff_code": staff_code,
                 "org_code": org.code,
+                "client_org_role": user.client_org_role,
             },
             ip_address=meta.ip_address,
             user_agent=meta.user_agent,
@@ -539,8 +567,10 @@ async def attach_or_provision_claimant_user(
         kwargs={
             "to_email": email,
             "full_name": user.full_name,
+            "org_name": org.name,
+            "org_code": org.code,
+            "client_org_role": payload.client_org_role.value,
             "staff_code": staff_code,
-            "role_name": f"Claimant ({org.name})",
             "temp_password": temp_password,
             "reference_id": str(user.id),
         }
@@ -552,6 +582,7 @@ async def attach_or_provision_claimant_user(
             email=email,
             full_name=user.full_name,
             staff_code=staff_code,
+            client_org_role=payload.client_org_role,
             scope=RoleScope.CASE_PARTY,
             status=UserStatus.ACTIVE,
             roles=[RoleCode.CLAIMANT.value],
@@ -560,6 +591,286 @@ async def attach_or_provision_claimant_user(
             message=f"Claimant account {staff_code} provisioned for {org.name}.",
         ),
         dispatch,
+    )
+
+
+async def update_claimant_org_user(
+    db: AsyncSession,
+    *,
+    principal: AuthenticatedPrincipal,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    payload: ClaimantOrgUserUpdateRequest,
+    meta: RequestMeta,
+) -> ClaimantOrgUserUpdateResponse:
+    org = await db.get(ClientOrg, org_id)
+    if org is None:
+        raise NotFoundError("Claimant organization not found.", code="ORG_NOT_FOUND")
+
+    user = (
+        await db.execute(
+            select(User)
+            .where(User.id == user_id, User.claimant_org_id == org.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if user is None:
+        raise NotFoundError(
+            "User is not linked to this claimant organization.",
+            code="ORG_USER_NOT_FOUND",
+        )
+
+    now = utcnow()
+    sessions_revoked = 0
+    old_snap: dict[str, Any] = {}
+    new_snap: dict[str, Any] = {}
+    clean_reason = _clean_opt(payload.reason)
+
+    if payload.unlink:
+        old_snap = {
+            "claimant_org_id": str(org.id),
+            "client_org_role": user.client_org_role,
+        }
+        user.claimant_org_id = None
+        user.client_org_role = None
+        user.token_version = int(user.token_version or 1) + 1
+        sessions_revoked = await revoke_all_user_refresh_tokens(db, user.id, now=now)
+        new_snap = {"claimant_org_id": None, "client_org_role": None, "unlinked": True}
+    else:
+        if payload.client_org_role is not None:
+            old_snap["client_org_role"] = user.client_org_role
+            user.client_org_role = payload.client_org_role.value
+            new_snap["client_org_role"] = user.client_org_role
+            user.token_version = int(user.token_version or 1) + 1
+            sessions_revoked = await revoke_all_user_refresh_tokens(db, user.id, now=now)
+
+        if payload.status is not None:
+            old_snap["status"] = user.status
+            user.status = payload.status.value
+            new_snap["status"] = user.status
+            if payload.status != UserStatus.ACTIVE:
+                user.token_version = int(user.token_version or 1) + 1
+                sessions_revoked += await revoke_all_user_refresh_tokens(db, user.id, now=now)
+
+    await write_audit_log_async(
+        db,
+        AuditEvent(
+            entity_type="CLIENT_ORG_USER",
+            entity_id=str(user.id),
+            action="CLAIMANT_ORG_USER_UPDATED",
+            actor_id=principal.user_id,
+            actor_staff_code_snapshot=principal.staff_code,
+            actor_role_snapshot=principal.primary_role,
+            reason=clean_reason,
+            old_value=old_snap,
+            new_value=new_snap,
+            ip_address=meta.ip_address,
+            user_agent=meta.user_agent,
+        ),
+    )
+    await db.commit()
+    await db.refresh(user)
+
+    return ClaimantOrgUserUpdateResponse(
+        org_id=org.id,
+        user_id=user.id,
+        staff_code=user.staff_code,
+        email=user.email,
+        full_name=user.full_name,
+        client_org_role=(
+            ClientOrgRole(user.client_org_role) if user.client_org_role else None
+        ),
+        status=UserStatus(user.status),
+        unlinked=bool(payload.unlink),
+        sessions_revoked=sessions_revoked,
+        message=(
+            f"Unlinked {user.full_name} from {org.name}."
+            if payload.unlink
+            else f"Updated {user.full_name} in {org.name}."
+        ),
+    )
+
+
+async def get_client_self_org(
+    db: AsyncSession,
+    *,
+    principal: AuthenticatedPrincipal,
+) -> ClientSelfOrgResponse:
+    if principal.claimant_org_id is None:
+        raise NotFoundError("No organization bound to this account.", code="ORG_NOT_BOUND")
+
+    org = await db.get(ClientOrg, principal.claimant_org_id)
+    if org is None:
+        raise NotFoundError("Claimant organization not found.", code="ORG_NOT_FOUND")
+
+    total_cases = int(
+        (
+            await db.execute(
+                select(func.count(Case.id)).where(
+                    Case.claimant_org_id == org.id,
+                    Case.is_deleted.is_(False),
+                )
+            )
+        ).scalar_one()
+    )
+    active_cases = int(
+        (
+            await db.execute(
+                select(func.count(Case.id)).where(
+                    Case.claimant_org_id == org.id,
+                    Case.is_deleted.is_(False),
+                    Case.is_archived.is_(False),
+                )
+            )
+        ).scalar_one()
+    )
+
+    from app.modules.case_imports.models import (
+        BulkCaseFolder,
+        BulkFolderStatus,
+        CaseImportBatch,
+        CaseImportBatchStatus,
+        CaseImportSourceType,
+    )
+
+    active_folders = int(
+        (
+            await db.execute(
+                select(func.count(BulkCaseFolder.id)).where(
+                    BulkCaseFolder.client_org_id == org.id,
+                    BulkCaseFolder.status.in_(
+                        [BulkFolderStatus.OPEN.value, BulkFolderStatus.ACTIVE.value]
+                    ),
+                )
+            )
+        ).scalar_one()
+    )
+    pending_bulk_requests = int(
+        (
+            await db.execute(
+                select(func.count(CaseImportBatch.id)).where(
+                    CaseImportBatch.client_org_id == org.id,
+                    CaseImportBatch.source_type == CaseImportSourceType.ORG_REQUEST.value,
+                    CaseImportBatch.status.in_(
+                        [
+                            CaseImportBatchStatus.SUBMITTED.value,
+                            CaseImportBatchStatus.PARSING.value,
+                            CaseImportBatchStatus.UNDER_REVIEW.value,
+                            CaseImportBatchStatus.CHANGES_REQUESTED.value,
+                            CaseImportBatchStatus.HAS_ERRORS.value,
+                            CaseImportBatchStatus.VALIDATED.value,
+                            CaseImportBatchStatus.CONFIRMING.value,
+                        ]
+                    ),
+                )
+            )
+        ).scalar_one()
+    )
+
+    mgr_rows = (
+        await db.execute(
+            select(
+                User.id,
+                User.full_name,
+                User.staff_code,
+                User.email,
+                User.phone,
+                func.count(func.distinct(Case.id)),
+            )
+            .join(CaseManagerAssignment, CaseManagerAssignment.case_manager_id == User.id)
+            .join(Case, Case.id == CaseManagerAssignment.case_id)
+            .where(
+                Case.claimant_org_id == org.id,
+                Case.is_deleted.is_(False),
+                Case.is_archived.is_(False),
+                CaseManagerAssignment.is_active.is_(True),
+            )
+            .group_by(User.id, User.full_name, User.staff_code, User.email, User.phone)
+        )
+    ).all()
+
+    managers = [
+        ClientAssignedManagerBrief(
+            user_id=uid,
+            full_name=fname,
+            staff_code=scode,
+            email=em,
+            phone=ph,
+            department=None,
+            designation="Case Manager",
+            active_case_count=int(cnt),
+        )
+        for uid, fname, scode, em, ph, cnt in mgr_rows
+    ]
+
+    return ClientSelfOrgResponse(
+        id=org.id,
+        code=org.code,
+        name=org.name,
+        org_type=org.org_type,
+        gstin=org.gstin,
+        city=org.city,
+        state=org.state,
+        is_active=org.is_active,
+        my_client_org_role=(
+            ClientOrgRole(principal.client_org_role)
+            if principal.client_org_role
+            else None
+        ),
+        total_cases=total_cases,
+        active_cases=active_cases,
+        active_folders=active_folders,
+        pending_bulk_requests=pending_bulk_requests,
+        assigned_case_managers=managers,
+    )
+
+
+async def list_client_self_team(
+    db: AsyncSession,
+    *,
+    principal: AuthenticatedPrincipal,
+) -> ClientTeamListResponse:
+    if principal.claimant_org_id is None:
+        raise NotFoundError("No organization bound to this account.", code="ORG_NOT_BOUND")
+
+    org = await db.get(ClientOrg, principal.claimant_org_id)
+    if org is None:
+        raise NotFoundError("Claimant organization not found.", code="ORG_NOT_FOUND")
+
+    members = (
+        (
+            await db.execute(
+                select(User)
+                .where(User.claimant_org_id == org.id)
+                .order_by(User.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    items = [
+        ClientTeamMemberItem(
+            id=m.id,
+            email=m.email,
+            full_name=m.full_name,
+            phone=m.phone,
+            staff_code=m.staff_code,
+            client_org_role=(
+                ClientOrgRole(m.client_org_role) if m.client_org_role else None
+            ),
+            status=UserStatus(m.status),
+            last_login_at=m.last_login_at,
+            created_at=m.created_at,
+        )
+        for m in members
+    ]
+    return ClientTeamListResponse(
+        org_id=org.id,
+        org_code=org.code,
+        org_name=org.name,
+        items=items,
+        total=len(items),
     )
 
 
