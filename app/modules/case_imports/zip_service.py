@@ -18,6 +18,7 @@ from app.core.audit import AuditEvent, write_audit_log_async, write_audit_log_sy
 from app.core.cloudinary_storage import (
     build_case_doc_folder,
     build_import_folder,
+    configure_cloudinary,
     delete_asset_sync,
     generate_signed_url,
     sanitize_filename,
@@ -98,16 +99,12 @@ def extract_loan_id_from_filename(filename: str) -> str | None:
 def detect_doc_type(filename: str) -> str:
     """Infers BulkZipDocType from normalized filename keywords."""
     lower = Path(filename).stem.lower()
-    if any(k in lower for k in ("agreement", "loan_agr", "sanction", "facility", "contract")):
+    if any(k in lower for k in ("agreement", "loan_agr", "sanction", "facility", "contract", "loan_doc")):
         return BulkZipDocType.LOAN_AGREEMENT.value
-    if any(k in lower for k in ("soa", "statement_of_account", "ledger", "account_statement")):
-        return BulkZipDocType.STATEMENT_OF_ACCOUNT.value
+    if any(k in lower for k in ("soa", "statement_of_account", "statement", "ledger", "account_statement")):
+        return BulkZipDocType.SOA.value
     if any(k in lower for k in ("kyc", "pan", "id_proof", "address_proof", "ovd")):
         return BulkZipDocType.KYC.value
-    if any(k in lower for k in ("notice", "sec21", "sec_21", "demand", "recall", "lrn")):
-        return BulkZipDocType.NOTICE.value
-    if any(k in lower for k in ("evidence", "exhibit", "proof", "receipt", "cheque", "ecs", "nach")):
-        return BulkZipDocType.EVIDENCE.value
     return BulkZipDocType.OTHER.value
 
 
@@ -128,6 +125,7 @@ def _cleanup_storage_ref(public_id: str | None, url: str | None) -> None:
         return
     if public_id:
         try:
+            configure_cloudinary()
             delete_asset_sync(
                 public_id=public_id,
                 resource_type="raw",
@@ -158,6 +156,7 @@ def _materialize_zip_to_path(
             raise FileNotFoundError(f"Staged ZIP not found locally: {p.name}")
         return p, False
     if storage_public_id:
+        configure_cloudinary()
         signed = generate_signed_url(
             public_id=storage_public_id,
             resource_type="raw",
@@ -228,17 +227,15 @@ def _record_artifact(
     art = BulkZipArtifact(
         batch_id=batch_id,
         entry_name=entry_name[:512],
-        original_filename=original_filename[:255],
-        doc_type=doc_type or BulkZipDocType.OTHER.value,
-        mime_type=(mime_type or "application/octet-stream")[:120],
+        detected_doc_type=doc_type or BulkZipDocType.OTHER.value,
         matched_loan_id=matched_loan_id,
         matched_row_id=matched_row_id,
         matched_case_id=matched_case_id,
         vault_document_id=vault_document_id,
         sha256_hash=sha256_hash,
-        file_size_bytes=max(0, int(bytes_size)),
+        bytes_size=max(0, int(bytes_size)),
         cloudinary_public_id=cloudinary_public_id,
-        secure_url=secure_url,
+        cloudinary_url=secure_url,
         status=status.value,
         error_message=error_message[:1000] if error_message else None,
     )
@@ -273,6 +270,7 @@ def process_bulk_zip_sync(
     notify_error_ctx: dict[str, Any] | None = None
 
     try:
+        configure_cloudinary()
         with get_sync_db() as session:
             batch = session.execute(
                 select(CaseImportBatch).where(CaseImportBatch.id == bid).with_for_update()
@@ -872,15 +870,15 @@ async def get_zip_report_async(
             {
                 "id": str(a.id),
                 "entry_name": a.entry_name,
-                "original_filename": a.original_filename,
-                "doc_type": a.doc_type,
-                "mime_type": a.mime_type,
+                "original_filename": PurePosixPath(a.entry_name.replace("\\", "/")).name,
+                "doc_type": a.detected_doc_type,
+                "mime_type": mimetypes.guess_type(a.entry_name)[0] or "application/pdf",
                 "matched_loan_id": a.matched_loan_id,
                 "matched_row_id": str(a.matched_row_id) if a.matched_row_id else None,
                 "matched_case_id": str(a.matched_case_id) if a.matched_case_id else None,
                 "vault_document_id": str(a.vault_document_id) if a.vault_document_id else None,
                 "sha256_hash": a.sha256_hash,
-                "file_size_bytes": a.file_size_bytes,
+                "file_size_bytes": a.bytes_size,
                 "cloudinary_public_id": a.cloudinary_public_id,
                 "status": a.status,
                 "error_message": a.error_message,
@@ -915,6 +913,7 @@ async def get_artifact_preview_url_async(
     if not art.cloudinary_public_id:
         raise ValidationDomainError("Artifact does not have a previewable cloud asset.")
 
+    configure_cloudinary()
     signed_url = generate_signed_url(
         public_id=art.cloudinary_public_id,
         resource_type="raw",
@@ -923,8 +922,8 @@ async def get_artifact_preview_url_async(
     )
     return {
         "artifact_id": str(art.id),
-        "original_filename": art.original_filename,
-        "mime_type": art.mime_type,
+        "original_filename": PurePosixPath(art.entry_name.replace("\\", "/")).name,
+        "mime_type": mimetypes.guess_type(art.entry_name)[0] or "application/pdf",
         "sha256_hash": art.sha256_hash,
         "preview_url": signed_url,
     }
