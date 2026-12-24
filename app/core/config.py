@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     DEMO_MODE: bool = True
     API_V1_PREFIX: str = "/api/v1"
     FRONTEND_URL: str = "http://localhost:3000"
-    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
+    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173,https://iidrc-portal.vercel.app"
     TIMEZONE: str = "Asia/Kolkata"
 
     # Security & JWT (OAuth & reCAPTCHA intentionally deferred)
