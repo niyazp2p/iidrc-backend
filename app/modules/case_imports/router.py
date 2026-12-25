@@ -6,7 +6,6 @@ from fastapi import (
     File,
     Form,
     Query,
-    Request,
     Response,
     UploadFile,
     status,
@@ -34,6 +33,9 @@ from app.modules.case_imports.models import (
 from app.modules.case_imports.schemas import (
     BatchActionResponse,
     BatchArchiveRequest,
+    BatchAssignManagerRequest,
+    BatchRejectRequest,
+    BatchRequestChangesRequest,
     BatchRestoreRequest,
     BatchVerificationReportResponse,
     BulkCaseFolderAssignRequest,
@@ -60,7 +62,11 @@ from app.modules.case_imports.schemas import (
 router = APIRouter(prefix="/case-imports", tags=["Case Imports"])
 
 
-def _require_org_portal_user(principal: AuthenticatedPrincipal) -> None:
+def _require_org_portal_user(
+    principal: AuthenticatedPrincipal,
+    *,
+    required_permission: str | None = None,
+) -> None:
     if principal.has_any_role(RoleCode.ARBITRATOR):
         raise ForbiddenError(
             "Arbitrators cannot access bulk intake routes.",
@@ -68,8 +74,13 @@ def _require_org_portal_user(principal: AuthenticatedPrincipal) -> None:
         )
     if not principal.has_any_role(RoleCode.CLAIMANT) and not principal.is_super_admin:
         raise ForbiddenError(
-            "Only claimant organization users can submit organization bulk requests.",
+            "Only claimant organization users can access organization bulk request routes.",
             code="ORG_PORTAL_REQUIRED",
+        )
+    if required_permission and not principal.has_permission(required_permission):
+        raise ForbiddenError(
+            f"Missing required permission: {required_permission}",
+            code="INSUFFICIENT_PERMISSIONS",
         )
 
 
@@ -140,7 +151,7 @@ async def create_org_bulk_request(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     meta: RequestMeta = Depends(get_request_meta),
 ) -> ImportBatchCreateResponse:
-    _require_org_portal_user(principal)
+    _require_org_portal_user(principal, required_permission="imports:request:create")
     excel_bytes = await excel_file.read()
     zip_bytes: bytes | None = None
     zip_name: str | None = None
@@ -174,7 +185,7 @@ async def list_my_org_bulk_requests(
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> ImportBatchListResponse:
-    _require_org_portal_user(principal)
+    _require_org_portal_user(principal, required_permission="imports:request:read:own")
     if principal.claimant_org_id is None and not principal.is_super_admin:
         raise ForbiddenError("No claimant organization bound to account.", code="ORG_NOT_BOUND")
 
@@ -201,12 +212,18 @@ async def list_import_batches(
     status_filter: CaseImportBatchStatus | None = Query(default=None, alias="status"),
     client_org_id: uuid.UUID | None = Query(default=None),
     folder_id: uuid.UUID | None = Query(default=None),
+    unassigned_only: bool = Query(default=False),
     search: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> ImportBatchListResponse:
     return await service.list_batches(
@@ -216,6 +233,7 @@ async def list_import_batches(
         status=status_filter,
         client_org_id=client_org_id,
         folder_id=folder_id,
+        unassigned_only=unassigned_only,
         search=search,
         archived_only=False,
         limit=limit,
@@ -337,7 +355,7 @@ async def assign_bulk_folder(
 
 
 # ---------------------------------------------------------------------------
-# Batch Detail, Rows, Verification, Review & Actions
+# Batch Detail, Rows, CM Assignment, Verification, Review & Actions
 # ---------------------------------------------------------------------------
 
 
@@ -350,10 +368,37 @@ async def get_import_batch(
     batch_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> ImportBatchSummary:
     return await service.get_batch_detail(db, principal=principal, batch_id=batch_id)
+
+
+@router.patch(
+    "/{batch_id}/assign-manager",
+    response_model=ImportBatchSummary,
+    summary="Assign Case Manager to Bulk Request (Pre-Confirm Review)",
+)
+async def assign_manager_to_batch(
+    batch_id: uuid.UUID,
+    payload: BatchAssignManagerRequest,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_permission("cases:assign:manager")),
+    meta: RequestMeta = Depends(get_request_meta),
+) -> ImportBatchSummary:
+    return await service.assign_batch_case_manager(
+        db,
+        principal=principal,
+        batch_id=batch_id,
+        case_manager_id=payload.case_manager_id,
+        reason=payload.reason,
+        meta=meta,
+    )
 
 
 @router.get(
@@ -369,7 +414,12 @@ async def list_import_batch_rows(
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> ImportRowListResponse:
     return await service.list_batch_rows(
@@ -415,7 +465,11 @@ async def revalidate_import_batch(
     batch_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:review:assigned",
+        )
     ),
     meta: RequestMeta = Depends(get_request_meta),
 ) -> RevalidateResponse:
@@ -433,12 +487,43 @@ async def verify_import_batch(
     batch_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:review:assigned",
+        )
     ),
     meta: RequestMeta = Depends(get_request_meta),
 ) -> BatchVerificationReportResponse:
     return await service.verify_batch_excel_vs_zip(
         db, principal=principal, batch_id=batch_id, meta=meta
+    )
+
+
+@router.get(
+    "/{batch_id}/validation-report",
+    summary="Download Excel vs. ZIP Validation Report (JSON or CSV)",
+)
+async def download_validation_report(
+    batch_id: uuid.UUID,
+    fmt: str = Query(default="json", alias="format", pattern="^(json|csv)$"),
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
+    ),
+) -> Response:
+    content, media_type, filename = await service.build_validation_report_async(
+        db, principal=principal, batch_id=batch_id, fmt=fmt
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -457,7 +542,7 @@ async def resubmit_org_bulk_request(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     meta: RequestMeta = Depends(get_request_meta),
 ) -> OrgBulkRequestResubmitResponse:
-    _require_org_portal_user(principal)
+    _require_org_portal_user(principal, required_permission="imports:request:resubmit")
     excel_name: str | None = None
     excel_bytes: bytes | None = None
     if excel_file is not None and (excel_file.filename or "").strip():
@@ -490,9 +575,11 @@ async def resubmit_org_bulk_request(
 )
 async def request_changes_on_batch(
     batch_id: uuid.UUID,
-    payload: BatchArchiveRequest,
+    payload: BatchRequestChangesRequest,
     db: AsyncSession = Depends(get_db),
-    principal: AuthenticatedPrincipal = Depends(require_permission("imports:batch:confirm")),
+    principal: AuthenticatedPrincipal = Depends(
+        require_any_permission("imports:batch:confirm", "imports:batch:review:assigned")
+    ),
     meta: RequestMeta = Depends(get_request_meta),
 ) -> BatchActionResponse:
     return await service.request_changes_on_batch(
@@ -507,11 +594,11 @@ async def request_changes_on_batch(
 @router.post(
     "/{batch_id}/reject",
     response_model=BatchActionResponse,
-    summary="Reject Bulk Import Batch",
+    summary="Reject Bulk Import Batch (Admin Only)",
 )
 async def reject_import_batch(
     batch_id: uuid.UUID,
-    payload: BatchArchiveRequest,
+    payload: BatchRejectRequest,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(require_permission("imports:batch:confirm")),
     meta: RequestMeta = Depends(get_request_meta),
@@ -529,7 +616,7 @@ async def reject_import_batch(
     "/{batch_id}/confirm",
     response_model=ConfirmBatchResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Confirm Import Batch & Queue Case Creation",
+    summary="Confirm Import Batch & Queue Case Creation (Admin Only)",
 )
 async def confirm_import_batch(
     batch_id: uuid.UUID,
@@ -599,7 +686,12 @@ async def list_batch_messages(
     batch_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> ImportMessageListResponse:
     return await service.list_batch_messages(db, principal=principal, batch_id=batch_id)
@@ -631,7 +723,7 @@ async def create_batch_message(
 @router.post(
     "/{batch_id}/documents-zip",
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Upload 200 MB Documents ZIP for Loan_ID Matching",
+    summary="Upload 200 MB Documents ZIP for 3-Tier Matching",
 )
 async def upload_documents_zip(
     batch_id: uuid.UUID,
@@ -658,7 +750,12 @@ async def get_documents_zip_report(
     batch_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> dict:
     return await zip_service.get_zip_report_async(
@@ -675,7 +772,12 @@ async def preview_zip_artifact(
     artifact_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(
-        require_any_permission("imports:batch:read", "imports:batch:confirm", "client:org:read")
+        require_any_permission(
+            "imports:batch:read",
+            "imports:batch:confirm",
+            "imports:batch:read:assigned",
+            "client:org:read",
+        )
     ),
 ) -> dict:
     return await zip_service.get_artifact_preview_url_async(

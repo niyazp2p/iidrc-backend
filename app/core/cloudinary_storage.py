@@ -1,7 +1,9 @@
 import io
 import re
+import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import cloudinary
@@ -9,7 +11,7 @@ import cloudinary.uploader
 import cloudinary.utils
 import httpx
 from fastapi.concurrency import run_in_threadpool
-from functools import partial
+
 from app.core.config import settings
 from app.core.exceptions import StorageError, ValidationDomainError
 from app.core.logging import get_logger
@@ -65,7 +67,9 @@ def validate_upload_file(filename: str, size_bytes: int, max_mb: int | None = No
     if size_bytes <= 0:
         raise ValidationDomainError("Uploaded file is empty.")
     if size_bytes > limit_bytes:
-        raise ValidationDomainError(f"File exceeds maximum allowed size of {max_mb or settings.MAX_UPLOAD_SIZE_MB} MB.")
+        raise ValidationDomainError(
+            f"File exceeds maximum allowed size of {max_mb or settings.MAX_UPLOAD_SIZE_MB} MB."
+        )
     return ext
 
 
@@ -167,30 +171,17 @@ def generate_signed_url(
     as_attachment: bool = False,
     file_format: str = "",
 ) -> str:
-    """Generates a signed URL (uses expiring private_download_url when as_attachment=True)."""
-    import time
-
+    """Generates a time-limited signed URL for both inline previews and downloads."""
     expires_at = int(time.time()) + (ttl_seconds or settings.CLOUDINARY_SIGNED_URL_TTL_SECONDS)
-
-    if as_attachment:
-        fmt = "" if resource_type == "raw" else file_format.lstrip(".")
-        return cloudinary.utils.private_download_url(
-            public_id,
-            fmt,
-            resource_type=resource_type,
-            type=delivery_type,
-            attachment=True,
-            expires_at=expires_at,
-        )
-
-    url, _ = cloudinary.utils.cloudinary_url(
+    fmt = "" if resource_type == "raw" else file_format.lstrip(".")
+    return cloudinary.utils.private_download_url(
         public_id,
+        fmt,
         resource_type=resource_type,
         type=delivery_type,
-        sign_url=True,
-        secure=True,
+        attachment=bool(as_attachment),
+        expires_at=expires_at,
     )
-    return url
 
 
 def verify_asset_integrity_sync(

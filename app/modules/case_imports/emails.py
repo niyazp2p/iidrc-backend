@@ -114,6 +114,49 @@ def enqueue_bulk_request_received_email(
         return None
 
 
+def enqueue_bulk_request_assigned_cm_email(
+    *,
+    to_email: str,
+    recipient_name: str,
+    batch_code: str,
+    org_name: str,
+    org_code: str,
+    total_rows: int,
+    zip_attached: bool,
+    assigned_by_name: str,
+    assigned_at_ist: str,
+    batch_id: str,
+    reason: str | None = None,
+) -> str | None:
+    try:
+        res = send_templated_email.delay(
+            to_emails=[to_email.strip().lower()],
+            subject=f"{_brand_prefix()} — Bulk Request Assigned for Review ({batch_code})",
+            template_name="bulk_request_assigned_cm.html",
+            context={
+                "badge_label": "Review Assignment",
+                "recipient_name": recipient_name,
+                "batch_code": batch_code,
+                "org_name": org_name,
+                "org_code": org_code,
+                "total_rows": total_rows,
+                "zip_attached": zip_attached,
+                "assigned_by_name": assigned_by_name,
+                "assigned_at_ist": assigned_at_ist,
+                "reason": reason or "Assigned for Excel and ZIP verification prior to confirmation.",
+                "batch_url": _batch_url(batch_id, is_org_recipient=False),
+            },
+            reply_to=_reply_to(),
+            reference_id=batch_id,
+        )
+        return str(res.id)
+    except Exception as exc:
+        logger.warning(
+            f"Failed to enqueue CM bulk request assignment email batch_code={batch_code}: {exc}"
+        )
+        return None
+
+
 def enqueue_bulk_changes_requested_email(
     *,
     to_emails: list[str],

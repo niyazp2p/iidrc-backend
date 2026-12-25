@@ -2,7 +2,7 @@ from typing import Any
 
 from app.core.logging import get_logger
 from app.core.redis_client import sync_distributed_lock
-from app.workers.base_task import BaseIIDRCTask, TRANSIENT_EXCEPTIONS
+from app.workers.base_task import TRANSIENT_EXCEPTIONS, BaseIIDRCTask
 from app.workers.celery_app import celery_app
 from app.workers.queues import QueueName
 
@@ -26,7 +26,7 @@ def parse_and_validate_batch(
     trigger_zip_verify: bool = False,
     **meta: Any,
 ) -> dict[str, Any]:
-    task_id = getattr(self.request, "id", None)
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
     lock_key = f"import_parse:{batch_id}"
 
     with sync_distributed_lock(lock_key, ttl_seconds=660) as acquired:
@@ -78,7 +78,7 @@ def confirm_and_create_cases(
     reason: str | None = None,
     **meta: Any,
 ) -> dict[str, Any]:
-    task_id = getattr(self.request, "id", None)
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
     lock_key = f"import_confirm:{batch_id}"
 
     with sync_distributed_lock(lock_key, ttl_seconds=660) as acquired:

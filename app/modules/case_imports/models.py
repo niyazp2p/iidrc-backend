@@ -38,6 +38,7 @@ class CaseImportBatchStatus(str, Enum):
     VALIDATED = "VALIDATED"
     HAS_ERRORS = "HAS_ERRORS"
     UNDER_REVIEW = "UNDER_REVIEW"
+    READY_FOR_REVIEW = "READY_FOR_REVIEW"
     CHANGES_REQUESTED = "CHANGES_REQUESTED"
     REJECTED = "REJECTED"
     CONFIRMING = "CONFIRMING"
@@ -166,6 +167,19 @@ class CaseImportBatch(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         index=True,
     )
+    assigned_case_manager_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    assigned_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     source_type: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -257,8 +271,8 @@ class CaseImportBatch(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
         CheckConstraint(
             "status IN ('SUBMITTED','PARSING','VALIDATED','HAS_ERRORS','UNDER_REVIEW',"
-            "'CHANGES_REQUESTED','REJECTED','CONFIRMING','COMPLETED','PARTIAL',"
-            "'FAILED','ARCHIVED')",
+            "'READY_FOR_REVIEW','CHANGES_REQUESTED','REJECTED','CONFIRMING','COMPLETED',"
+            "'PARTIAL','FAILED','ARCHIVED')",
             name="valid_status",
         ),
         CheckConstraint(
@@ -364,6 +378,7 @@ class BulkZipArtifact(Base, UUIDPrimaryKeyMixin):
         nullable=False,
     )
     entry_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    relative_folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
     matched_loan_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     matched_row_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -390,6 +405,7 @@ class BulkZipArtifact(Base, UUIDPrimaryKeyMixin):
         default=BulkZipDocType.OTHER.value,
         server_default=BulkZipDocType.OTHER.value,
     )
+    doc_type_label: Mapped[str | None] = mapped_column(String(100), nullable=True)
     pdf_text_verified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )

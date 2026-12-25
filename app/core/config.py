@@ -47,8 +47,8 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_MAX: int = 10
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
 
-    # Database & Redis / Celery
-    DATABASE_URL: str = "postgresql://postgres:niyaz2004@localhost:5432/iidrc_db"
+    # Database & Redis / Celery (set real DATABASE_URL in .env / Render)
+    DATABASE_URL: str = "postgresql://postgres:CHANGE_ME@localhost:5432/iidrc_db"
     REDIS_URL: str = "redis://localhost:6379/0"
     CELERY_BROKER_URL: str | None = None
     CELERY_RESULT_BACKEND: str | None = None
@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     CLOUDINARY_ROOT_FOLDER: str = "iidrc_odr"
     CLOUDINARY_SIGNED_URL_TTL_SECONDS: int = 300
     MAX_UPLOAD_SIZE_MB: int = 200
+
+    # Bulk ZIP Staging (optional shared persistent disk path for separate web/worker dynos)
+    BULK_ZIP_STAGING_DIR: str | None = None
+    MAX_ZIP_UPLOAD_MB: int = 200
 
     # Resend & Branding
     RESEND_API_KEY: str = ""

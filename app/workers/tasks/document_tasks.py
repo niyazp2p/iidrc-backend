@@ -1,37 +1,12 @@
-from pathlib import PurePosixPath
-import re
 from typing import Any
 
 from app.core.logging import get_logger
 from app.core.redis_client import sync_distributed_lock
-from app.workers.base_task import BaseIIDRCTask, TRANSIENT_EXCEPTIONS
+from app.workers.base_task import TRANSIENT_EXCEPTIONS, BaseIIDRCTask
 from app.workers.celery_app import celery_app
 from app.workers.queues import QueueName
 
 logger = get_logger("app.workers.documents")
-
-MAX_ZIP_ENTRIES = 1500
-MAX_ZIP_EXPANDED_BYTES = 600 * 1024 * 1024  # 600 MB expansion cap for 200 MB uploads
-MAX_ZIP_COMPRESSION_RATIO = 25.0
-_LOAN_ID_PATTERN = re.compile(r"^([A-Za-z0-9-]+?)(?:[_-].*)?$")
-
-
-def is_safe_zip_member(member_name: str) -> bool:
-    """Blocks absolute paths, ../ path-traversal entries, and macOS metadata inside bulk ZIPs."""
-    norm = member_name.replace("\\", "/")
-    path = PurePosixPath(norm)
-    return not (
-        path.is_absolute()
-        or ".." in path.parts
-        or norm.startswith("__MACOSX/")
-        or norm == "__MACOSX"
-    )
-
-
-def extract_loan_id_from_filename(filename: str) -> str | None:
-    stem = PurePosixPath(filename.replace("\\", "/")).stem.strip()
-    match = _LOAN_ID_PATTERN.match(stem)
-    return match.group(1).upper() if match else None
 
 
 @celery_app.task(
@@ -52,7 +27,7 @@ def process_bulk_zip(
     mode: str = "pre_confirm",
     **meta: Any,
 ) -> dict[str, Any]:
-    task_id = getattr(self.request, "id", None)
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
     lock_key = f"zip_ingest:{batch_id}"
 
     with sync_distributed_lock(lock_key, ttl_seconds=1260) as acquired:
@@ -94,7 +69,7 @@ def verify_case_vault(
     case_id: str,
     **meta: Any,
 ) -> dict[str, Any]:
-    task_id = getattr(self.request, "id", None)
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
     lock_key = f"vault_verify:{case_id}"
 
     with sync_distributed_lock(lock_key, ttl_seconds=360) as acquired:

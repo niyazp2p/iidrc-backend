@@ -1,6 +1,0 @@
-Name of the Borrower *,Borrower's Email *,Borrower's Number *,Borrower's Address *,Loan ID *,Name of the Co-borrower 1,Co-borrower's Email1,Co-borrower's Number 1
-Rohan Sharma,rohan.sharma@example.test,+919820100101,"14 MG Road, Connaught Place, New Delhi 110001",LN26D101,Priya Sharma,priya.sharma@example.test,+919820100102
-Ananya Verma,ananya.verma@example.test,+919820100103,"22 Link Road, Bandra West, Mumbai 400050",LN26D102,,,
-Karthik Iyer,karthik.iyer@example.test,+919820100104,"88 Indiranagar 100 Feet Rd, Bengaluru 560038",LN26D103,Meera Iyer,meera.iyer@example.test,+919820100105
-Sneha Kulkarni,sneha.kulkarni@example.test,+919820100106,"402 FC Road, Shivajinagar, Pune 411004",LN26D104,,,
-Arjun Malhotra,arjun.malhotra@example.test,+919820100107,"19 Park Street, Kolkata 700016",LN26D105,,,

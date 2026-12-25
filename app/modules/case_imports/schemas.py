@@ -62,6 +62,13 @@ class OrgBulkRequestResubmitResponse(BaseModel):
     message: str
 
 
+class BatchAssignManagerRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    case_manager_id: uuid.UUID
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
 class ImportBatchSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -75,6 +82,10 @@ class ImportBatchSummary(BaseModel):
     folder_name: str | None = None
     uploaded_by_id: uuid.UUID
     uploaded_by_name: str | None = None
+    assigned_case_manager_id: uuid.UUID | None = None
+    assigned_case_manager_name: str | None = None
+    assigned_by_id: uuid.UUID | None = None
+    assigned_at: datetime | None = None
     source_type: CaseImportSourceType = CaseImportSourceType.ADMIN_DIRECT
     file_name: str
     file_format: CaseImportFileFormat
@@ -201,13 +212,13 @@ class ConfirmBatchResponse(BaseModel):
 class BatchRequestChangesRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    reason: str = Field(..., min_length=5, max_length=2000)
+    reason: str = Field(..., min_length=3, max_length=2000)
 
 
 class BatchRejectRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    reason: str = Field(..., min_length=5, max_length=2000)
+    reason: str = Field(..., min_length=3, max_length=2000)
 
 
 class BatchArchiveRequest(BaseModel):
@@ -215,10 +226,12 @@ class BatchArchiveRequest(BaseModel):
 
     reason: str = Field(..., min_length=3, max_length=1000)
 
+
 class BatchRestoreRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     reason: str = Field(..., min_length=3, max_length=1000)
+
 
 class BatchActionResponse(BaseModel):
     batch_id: uuid.UUID
@@ -238,11 +251,13 @@ class BulkZipArtifactItem(BaseModel):
     id: uuid.UUID
     batch_id: uuid.UUID
     entry_name: str
+    relative_folder: str | None = None
     matched_loan_id: str | None = None
     matched_row_id: uuid.UUID | None = None
     matched_case_id: uuid.UUID | None = None
     vault_document_id: uuid.UUID | None = None
     detected_doc_type: BulkZipDocType = BulkZipDocType.OTHER
+    doc_type_label: str | None = None
     pdf_text_verified: bool = False
     sha256_hash: str | None = None
     bytes_size: int = 0
@@ -269,12 +284,14 @@ class BulkZipReportResponse(BaseModel):
 
 class ArtifactPreviewResponse(BaseModel):
     artifact_id: uuid.UUID
-    batch_id: uuid.UUID
-    entry_name: str
+    batch_id: uuid.UUID | None = None
+    entry_name: str | None = None
+    original_filename: str | None = None
+    doc_type_label: str | None = None
     matched_loan_id: str | None = None
-    detected_doc_type: BulkZipDocType
+    detected_doc_type: BulkZipDocType | None = None
     sha256_hash: str | None = None
-    signed_url: str
+    preview_url: str
 
 
 class VerificationDiscrepancyRow(BaseModel):
@@ -452,7 +469,7 @@ class BulkCaseFolderAssignResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Bulk Case Actions (used by bulk_router.py in Drop 3B)
+# Bulk Case Actions (used by bulk_router.py)
 # ---------------------------------------------------------------------------
 
 
