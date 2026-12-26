@@ -4,11 +4,13 @@ from datetime import datetime, timezone
 
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditEvent, write_audit_log_async
-from app.core.cloudinary_storage import upload_bytes_sync
-from app.core.rbac import AuthenticatedPrincipal
+from app.core.cloudinary_storage import delete_asset_sync, upload_bytes_async
+from app.core.config import settings
+from app.core.rbac import AuthenticatedPrincipal, RoleCode, UserStatus
 from app.core.time_utils import format_ist
 from app.modules.arbitrators.models import (
     ArbitratorAssignment,
@@ -75,6 +77,47 @@ async def invite_arbitrator(
     actor: AuthenticatedPrincipal,
     ip_address: str | None,
 ) -> ArbitratorAssignmentResponse:
+    from app.modules.admin_iam.models import Role, User, UserRole
+    from app.modules.cases.models import Case, CaseStatus
+
+    case = (
+        await db.execute(
+            select(Case).where(Case.id == case_id, Case.is_deleted.is_(False))
+        )
+    ).scalar_one_or_none()
+    if case is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Case not found.",
+        )
+    if case.is_archived or case.status not in {
+        CaseStatus.REGISTERED.value,
+        CaseStatus.PAUSED.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Arbitrators can only be invited to active or paused registered cases.",
+        )
+
+    arb_user = (
+        await db.execute(
+            select(User)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                User.id == arbitrator_user_id,
+                User.status == UserStatus.ACTIVE.value,
+                Role.code == RoleCode.ARBITRATOR.value,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if arb_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Target user must be an active empanelled Arbitrator.",
+        )
+
     existing = await get_active_assignment(db, case_id)
     if existing is not None:
         raise HTTPException(
@@ -92,7 +135,14 @@ async def invite_arbitrator(
         reason=reason,
     )
     db.add(assignment)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An active or pending arbitrator assignment already exists for this case.",
+        ) from exc
 
     await write_audit_log_async(
         db,
@@ -102,6 +152,7 @@ async def invite_arbitrator(
             action="ARBITRATOR_INVITED",
             actor_id=actor.user_id,
             actor_staff_code_snapshot=actor.staff_code,
+            actor_role_snapshot=actor.primary_role,
             new_value={
                 "case_id": str(case_id),
                 "arbitrator_user_id": str(arbitrator_user_id),
@@ -140,6 +191,11 @@ async def respond_to_invitation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No pending arbitrator invitation found for this case.",
         )
+    if assignment.status != ArbitratorAssignmentStatus.INVITED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Invitation has already been {assignment.status.value.lower()}.",
+        )
 
     old_status = assignment.status.value
     assignment.status = decision
@@ -154,6 +210,7 @@ async def respond_to_invitation(
             action=f"ARBITRATOR_{decision.value}",
             actor_id=actor.user_id,
             actor_staff_code_snapshot=actor.staff_code,
+            actor_role_snapshot=actor.primary_role,
             old_value={"status": old_status},
             new_value={"status": decision.value},
             reason=reason,
@@ -175,6 +232,9 @@ async def upload_section_12_declaration(
     actor: AuthenticatedPrincipal,
     ip_address: str | None,
 ) -> tuple[ArbitratorAssignmentResponse, dict]:
+    from app.modules.admin_iam.models import User
+    from app.modules.cases.models import Case, CaseParty, PartyRole
+
     assignment = await get_active_assignment(db, case_id)
     if assignment is None or assignment.arbitrator_user_id != actor.user_id:
         raise HTTPException(
@@ -194,6 +254,14 @@ async def upload_section_12_declaration(
             detail="Section 12(1) declaration has already been signed and locked.",
         )
 
+    filename = (file.filename or "").strip() or f"sec12_{assignment.id}.pdf"
+    is_pdf = filename.lower().endswith(".pdf") or file.content_type == "application/pdf"
+    if not is_pdf:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Section 12(1) declaration must be uploaded as a PDF file.",
+        )
+
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty declaration file.")
@@ -201,70 +269,136 @@ async def upload_section_12_declaration(
         raise HTTPException(status_code=413, detail="Declaration file exceeds 15 MB limit.")
 
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    folder = f"iidrc_odr/cases/{case_id}/stage_04/neutrality"
-    upload_meta = upload_bytes_sync(
-        raw_bytes,
+    root_folder = settings.CLOUDINARY_ROOT_FOLDER or "iidrc_odr"
+    folder = f"{root_folder}/cases/{case_id}/stage_04/neutrality"
+
+    upload_meta = await upload_bytes_async(
+        data=raw_bytes,
+        filename=filename,
         folder=folder,
-        public_id_prefix=f"sec12_{assignment.id}",
-        resource_type="raw",
+        delivery_type="authenticated",
+        force_raw=True,
+        max_mb=15,
     )
 
     now_utc = datetime.now(timezone.utc)
     declaration = NeutralityDeclaration(
         assignment_id=assignment.id,
         case_id=case_id,
-        cloudinary_public_id=upload_meta["public_id"],
+        cloudinary_public_id=upload_meta.public_id,
         sha256_hash=sha256_hex,
-        disclosure_notes=disclosure_notes,
+        disclosure_notes=disclosure_notes.strip() if disclosure_notes else None,
         disclosed_to_claimant_at=now_utc,
         disclosed_to_respondent_at=now_utc,
         signed_at=now_utc,
     )
-    db.add(declaration)
-    assignment.vault_unlocked = True
-    await db.flush()
+    try:
+        db.add(declaration)
+        assignment.vault_unlocked = True
+        await db.flush()
 
-    await write_audit_log_async(
-        db,
-        AuditEvent(
-            entity_type="neutrality_declaration",
-            entity_id=str(declaration.id),
-            action="SECTION_12_DECLARATION_DISCLOSED",
-            actor_id=actor.user_id,
-            actor_staff_code_snapshot=actor.staff_code,
-            new_value={
-                "case_id": str(case_id),
-                "assignment_id": str(assignment.id),
-                "sha256_hash": sha256_hex,
-                "vault_unlocked": True,
-            },
-            reason="Section 12(1) neutrality gate satisfied and Vault unlocked.",
-            ip_address=ip_address,
-        ),
-    )
-    await db.commit()
+        await write_audit_log_async(
+            db,
+            AuditEvent(
+                entity_type="neutrality_declaration",
+                entity_id=str(declaration.id),
+                action="SECTION_12_DECLARATION_DISCLOSED",
+                actor_id=actor.user_id,
+                actor_staff_code_snapshot=actor.staff_code,
+                actor_role_snapshot=actor.primary_role,
+                new_value={
+                    "case_id": str(case_id),
+                    "assignment_id": str(assignment.id),
+                    "sha256_hash": sha256_hex,
+                    "vault_unlocked": True,
+                },
+                reason="Section 12(1) neutrality gate satisfied and Vault unlocked.",
+                ip_address=ip_address,
+            ),
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        delete_asset_sync(
+            public_id=upload_meta.public_id,
+            resource_type="raw",
+            delivery_type="authenticated",
+        )
+        raise
+
     await db.refresh(assignment)
     await db.refresh(declaration)
 
-    email_payload = {
-        "case_id": str(case_id),
-        "arbitrator_name": actor.staff_code or str(actor.user_id),
-        "signed_at_ist": format_ist(now_utc),
-        "sha256_hash": sha256_hex,
-        "disclosure_notes": disclosure_notes or "",
+    # Gather context & party emails for post-commit notification
+    case = await db.get(Case, case_id)
+    case_no = (case.case_no if case and case.case_no else str(case_id)[:8].upper())
+    arb_user = await db.get(User, actor.user_id)
+    arbitrator_name = arb_user.full_name if arb_user else (actor.staff_code or "Arbitrator")
+
+    party_rows = (
+        await db.execute(
+            select(CaseParty.email).where(
+                CaseParty.case_id == case_id,
+                CaseParty.party_role.in_(
+                    [PartyRole.CLAIMANT.value, PartyRole.RESPONDENT.value]
+                ),
+                CaseParty.email.is_not(None),
+            )
+        )
+    ).all()
+    to_emails = list(
+        dict.fromkeys(em.strip().lower() for (em,) in party_rows if em and em.strip())
+    )
+
+    frontend_base = (settings.FRONTEND_URL or "https://iidrc.com").rstrip("/")
+    email_dispatch = {
+        "to_emails": to_emails,
+        "case_no": case_no,
+        "context": {
+            "case_no": case_no,
+            "recipient_name": "Party",
+            "arbitrator_name": arbitrator_name,
+            "signed_at_ist": format_ist(now_utc),
+            "sha256_hash": sha256_hex,
+            "disclosure_notes": disclosure_notes.strip() if disclosure_notes else "",
+            "vault_url": f"{frontend_base}/portal/cases/{case_id}",
+        },
     }
-    return _to_response(assignment, declaration), email_payload
+    return _to_response(assignment, declaration), email_dispatch
 
 
 async def get_declaration(
-    db: AsyncSession, case_id: uuid.UUID
+    db: AsyncSession,
+    case_id: uuid.UUID,
+    *,
+    actor: AuthenticatedPrincipal,
 ) -> NeutralityDeclarationResponse:
+    from app.modules.cases.models import Case
+    from app.modules.cases.service import _check_case_access
+
     assignment = await get_active_assignment(db, case_id)
+
+    # Assigned arbitrator may always check their own declaration status (pre- or post-upload)
+    is_own_assignment = (
+        assignment is not None and assignment.arbitrator_user_id == actor.user_id
+    )
+    if not is_own_assignment:
+        case = (
+            await db.execute(
+                select(Case).where(Case.id == case_id, Case.is_deleted.is_(False))
+            )
+        ).scalar_one_or_none()
+        if case is None:
+            raise HTTPException(status_code=404, detail="Case not found.")
+        await _check_case_access(db, actor, case)
+
     if assignment is None:
         raise HTTPException(status_code=404, detail="No arbitrator assignment found.")
     decl = await _get_declaration(db, assignment.id)
     if decl is None:
-        raise HTTPException(status_code=404, detail="Section 12(1) declaration not uploaded yet.")
+        raise HTTPException(
+            status_code=404, detail="Section 12(1) declaration not uploaded yet."
+        )
     return _to_decl_response(decl)
 
 

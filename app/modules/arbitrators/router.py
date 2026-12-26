@@ -3,7 +3,9 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.logging import get_logger
 from app.core.rbac import (
     AuthenticatedPrincipal,
     extract_client_ip,
@@ -23,6 +25,8 @@ from app.modules.arbitrators.service import (
     upload_section_12_declaration,
 )
 from app.workers.tasks.email_tasks import send_templated_email
+
+logger = get_logger("app.modules.arbitrators.router")
 
 router = APIRouter(prefix="/cases/{case_id}/arbitrator", tags=["Arbitrators & Neutrality"])
 
@@ -77,7 +81,7 @@ async def upload_declaration_endpoint(
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> ArbitratorAssignmentResponse:
-    response, email_ctx = await upload_section_12_declaration(
+    response, email_dispatch = await upload_section_12_declaration(
         db,
         case_id=case_id,
         file=file,
@@ -85,15 +89,25 @@ async def upload_declaration_endpoint(
         actor=principal,
         ip_address=extract_client_ip(request),
     )
-    # Commit-before-dispatch: enqueue disclosure email only after DB commit succeeds.
-    try:
-        send_templated_email.delay(
-            template_name="declaration_disclosed.html",
-            subject=f"Section 12(1) Declaration Disclosed — Case {case_id}",
-            context=email_ctx,
-        )
-    except Exception:
-        pass
+
+    to_emails = email_dispatch.get("to_emails") or []
+    case_no = email_dispatch.get("case_no") or str(case_id)[:8].upper()
+    if to_emails:
+        try:
+            brand = settings.BRAND_SHORT_NAME or "IIDRC"
+            send_templated_email.delay(
+                to_emails=to_emails,
+                subject=f"{brand} — Section 12(1) Declaration Disclosed ({case_no})",
+                template_name="declaration_disclosed.html",
+                context=email_dispatch["context"],
+                reply_to=settings.BRAND_SUPPORT_EMAIL or "support@iidrc.com",
+                reference_id=str(case_id),
+            )
+        except Exception as exc:
+            logger.warning(
+                f"Failed to enqueue Section 12(1) disclosure email case_id={case_id}: {exc}"
+            )
+
     return response
 
 
@@ -101,6 +115,6 @@ async def upload_declaration_endpoint(
 async def get_declaration_endpoint(
     case_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    _: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> NeutralityDeclarationResponse:
-    return await get_declaration(db, case_id)
+    return await get_declaration(db, case_id, actor=principal)
