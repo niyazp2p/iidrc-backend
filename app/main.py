@@ -32,10 +32,15 @@ from app.modules.platform_users.router import router as platform_users_router
 from app.modules.vault.router import case_vault_router, docs_router
 from app.modules.workflow.router import router as workflow_router
 from app.modules.vendors.router import admin_vendors_router
+from app.modules.arbitrators.workload_router import admin_arbitrators_router
 from app.modules.vendors.dispatch_router import (
     case_courier_router,
     courier_dispatches_router,
     vendor_portal_router,
+)
+from app.modules.arbitrators.router import (
+    arbitrator_me_router,
+    router as arbitrators_router,
 )
 from app.workers.celery_app import celery_app
 
@@ -103,6 +108,9 @@ def create_app() -> FastAPI:
     app.include_router(vendor_portal_router, prefix=settings.API_V1_PREFIX)
     app.include_router(case_courier_router, prefix=settings.API_V1_PREFIX)
     app.include_router(courier_dispatches_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(admin_arbitrators_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(arbitrators_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(arbitrator_me_router, prefix=settings.API_V1_PREFIX)
 
     client_portal_router = getattr(platform_users_router_module, "client_router", None)
     if client_portal_router is not None:

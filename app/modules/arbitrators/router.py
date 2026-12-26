@@ -5,9 +5,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.exceptions import ForbiddenError
 from app.core.logging import get_logger
 from app.core.rbac import (
     AuthenticatedPrincipal,
+    RoleCode,
     extract_client_ip,
     get_current_principal,
     require_permission,
@@ -19,8 +21,11 @@ from app.modules.arbitrators.schemas import (
     NeutralityDeclarationResponse,
 )
 from app.modules.arbitrators.service import (
+    get_current_assignment,
     get_declaration,
+    get_declaration_download_url,
     invite_arbitrator,
+    list_my_arbitrator_assignments,
     respond_to_invitation,
     upload_section_12_declaration,
 )
@@ -29,6 +34,26 @@ from app.workers.tasks.email_tasks import send_templated_email
 logger = get_logger("app.modules.arbitrators.router")
 
 router = APIRouter(prefix="/cases/{case_id}/arbitrator", tags=["Arbitrators & Neutrality"])
+arbitrator_me_router = APIRouter(prefix="/arbitrator/me", tags=["Arbitrator Portal"])
+
+
+@arbitrator_me_router.get("/assignments")
+async def list_my_assignments_endpoint(
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> list[dict]:
+    if not principal.has_any_role(RoleCode.ARBITRATOR) and not principal.is_super_admin:
+        raise ForbiddenError("Only arbitrators can access /arbitrator/me/assignments.")
+    return await list_my_arbitrator_assignments(db, actor=principal)
+
+
+@router.get("", response_model=ArbitratorAssignmentResponse)
+async def get_current_assignment_endpoint(
+    case_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> ArbitratorAssignmentResponse:
+    return await get_current_assignment(db, case_id, actor=principal)
 
 
 @router.post(
@@ -118,3 +143,12 @@ async def get_declaration_endpoint(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> NeutralityDeclarationResponse:
     return await get_declaration(db, case_id, actor=principal)
+
+
+@router.get("/declaration/download")
+async def get_declaration_download_endpoint(
+    case_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> dict:
+    return await get_declaration_download_url(db, case_id, actor=principal)

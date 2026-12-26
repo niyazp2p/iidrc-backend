@@ -8,7 +8,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import AuditEvent, write_audit_log_async
-from app.core.cloudinary_storage import delete_asset_sync, upload_bytes_async
+from app.core.cloudinary_storage import (
+    delete_asset_sync,
+    generate_signed_url,
+    upload_bytes_async,
+)
 from app.core.config import settings
 from app.core.rbac import AuthenticatedPrincipal, RoleCode, UserStatus
 from app.core.time_utils import format_ist
@@ -86,10 +90,7 @@ async def invite_arbitrator(
         )
     ).scalar_one_or_none()
     if case is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Case not found.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
     if case.is_archived or case.status not in {
         CaseStatus.REGISTERED.value,
         CaseStatus.PAUSED.value,
@@ -329,9 +330,8 @@ async def upload_section_12_declaration(
     await db.refresh(assignment)
     await db.refresh(declaration)
 
-    # Gather context & party emails for post-commit notification
     case = await db.get(Case, case_id)
-    case_no = (case.case_no if case and case.case_no else str(case_id)[:8].upper())
+    case_no = case.case_no if case and case.case_no else str(case_id)[:8].upper()
     arb_user = await db.get(User, actor.user_id)
     arbitrator_name = arb_user.full_name if arb_user else (actor.staff_code or "Arbitrator")
 
@@ -367,6 +367,33 @@ async def upload_section_12_declaration(
     return _to_response(assignment, declaration), email_dispatch
 
 
+async def get_current_assignment(
+    db: AsyncSession,
+    case_id: uuid.UUID,
+    *,
+    actor: AuthenticatedPrincipal,
+) -> ArbitratorAssignmentResponse:
+    from app.modules.cases.models import Case
+    from app.modules.cases.service import _check_case_access
+
+    assignment = await get_active_assignment(db, case_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="No arbitrator assignment found.")
+
+    if assignment.arbitrator_user_id != actor.user_id:
+        case = (
+            await db.execute(
+                select(Case).where(Case.id == case_id, Case.is_deleted.is_(False))
+            )
+        ).scalar_one_or_none()
+        if case is None:
+            raise HTTPException(status_code=404, detail="Case not found.")
+        await _check_case_access(db, actor, case)
+
+    decl = await _get_declaration(db, assignment.id)
+    return _to_response(assignment, decl)
+
+
 async def get_declaration(
     db: AsyncSession,
     case_id: uuid.UUID,
@@ -377,8 +404,6 @@ async def get_declaration(
     from app.modules.cases.service import _check_case_access
 
     assignment = await get_active_assignment(db, case_id)
-
-    # Assigned arbitrator may always check their own declaration status (pre- or post-upload)
     is_own_assignment = (
         assignment is not None and assignment.arbitrator_user_id == actor.user_id
     )
@@ -400,6 +425,69 @@ async def get_declaration(
             status_code=404, detail="Section 12(1) declaration not uploaded yet."
         )
     return _to_decl_response(decl)
+
+
+async def get_declaration_download_url(
+    db: AsyncSession,
+    case_id: uuid.UUID,
+    *,
+    actor: AuthenticatedPrincipal,
+) -> dict:
+    decl = await get_declaration(db, case_id, actor=actor)
+    ttl = getattr(settings, "CLOUDINARY_SIGNED_URL_TTL_SECONDS", 300)
+    signed_url = generate_signed_url(
+        public_id=decl.cloudinary_public_id,
+        resource_type="raw",
+        delivery_type="authenticated",
+        ttl_seconds=ttl,
+        as_attachment=False,
+    )
+    return {
+        "case_id": str(case_id),
+        "sha256_hash": decl.sha256_hash,
+        "signed_url": signed_url,
+        "expires_in_seconds": ttl,
+    }
+
+
+async def list_my_arbitrator_assignments(
+    db: AsyncSession,
+    *,
+    actor: AuthenticatedPrincipal,
+) -> list[dict]:
+    from app.modules.cases.models import Case
+
+    rows = (
+        await db.execute(
+            select(ArbitratorAssignment, Case, NeutralityDeclaration.signed_at)
+            .join(Case, Case.id == ArbitratorAssignment.case_id)
+            .outerjoin(
+                NeutralityDeclaration,
+                NeutralityDeclaration.assignment_id == ArbitratorAssignment.id,
+            )
+            .where(
+                ArbitratorAssignment.arbitrator_user_id == actor.user_id,
+                Case.is_deleted.is_(False),
+            )
+            .order_by(ArbitratorAssignment.created_at.desc())
+        )
+    ).all()
+
+    return [
+        {
+            "assignment_id": str(assign.id),
+            "case_id": str(case.id),
+            "case_no": case.case_no,
+            "title": case.title,
+            "status": assign.status.value,
+            "expertise_matched": assign.expertise_matched,
+            "vault_unlocked": bool(assign.vault_unlocked),
+            "reason": assign.reason,
+            "responded_at": assign.responded_at.isoformat() if assign.responded_at else None,
+            "declaration_signed_at": signed_at.isoformat() if signed_at else None,
+        }
+        for assign, case, signed_at in rows
+    ]
 
 
 async def _get_declaration(
