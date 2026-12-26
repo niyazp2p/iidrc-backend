@@ -12,9 +12,9 @@ from app.modules.admin_iam.models import User
 from app.modules.arbitrators.models import (
     ArbitratorAssignment,
     ArbitratorAssignmentStatus,
-    ArbitratorProfile,
     NeutralityDeclaration,
 )
+from app.modules.platform_users.models import ArbitratorProfile
 from app.modules.arbitrators.workload_schemas import (
     ArbitratorCaseAssignmentSummary,
     ArbitratorWorkloadItem,
