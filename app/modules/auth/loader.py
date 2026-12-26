@@ -19,6 +19,7 @@ from app.modules.admin_iam.models import (
     UserRole,
 )
 from app.modules.platform_users.models import ClientOrg
+from app.modules.vendors.models import CourierVendor, VendorStatus
 
 
 async def load_principal(
@@ -26,8 +27,9 @@ async def load_principal(
     request: Request,
 ) -> AuthenticatedPrincipal | None:
     """
-    Loads fresh user identity, roles, permissions, active delegations, and
-    ClientOrg status/metadata from PostgreSQL on every authenticated request.
+    Loads fresh user identity, roles, permissions, active delegations,
+    ClientOrg status/metadata, and CourierVendor status/metadata from
+    PostgreSQL on every authenticated request.
     Registered in app/main.py via register_principal_loader(load_principal).
     """
     raw_sub = payload.get("sub")
@@ -101,6 +103,29 @@ async def load_principal(
                 client_org_name = org_row[1]
                 client_org_code = org_row[2]
 
+        # 5. CourierVendor kill switch & metadata (fails closed if missing or non-ACTIVE)
+        vendor_id = getattr(user, "vendor_id", None)
+        vendor_is_active = True
+        vendor_code: str | None = None
+        vendor_name: str | None = None
+        if vendor_id is not None:
+            vendor_row = (
+                await db.execute(
+                    select(
+                        CourierVendor.status,
+                        CourierVendor.vendor_code,
+                        CourierVendor.brand_name,
+                        CourierVendor.legal_entity_name,
+                    ).where(CourierVendor.id == vendor_id)
+                )
+            ).one_or_none()
+            if vendor_row is None:
+                vendor_is_active = False
+            else:
+                vendor_is_active = vendor_row[0] == VendorStatus.ACTIVE.value
+                vendor_code = vendor_row[1]
+                vendor_name = vendor_row[2] or vendor_row[3]
+
         return AuthenticatedPrincipal(
             user_id=user.id,
             email=user.email,
@@ -118,5 +143,9 @@ async def load_principal(
             client_org_is_active=client_org_is_active,
             client_org_name=client_org_name,
             client_org_code=client_org_code,
+            vendor_id=vendor_id,
+            vendor_is_active=vendor_is_active,
+            vendor_code=vendor_code,
+            vendor_name=vendor_name,
             loan_id=user.loan_id,
         )

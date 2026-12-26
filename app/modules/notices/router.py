@@ -4,12 +4,14 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.exceptions import ForbiddenError
 from app.core.rbac import (
     AuthenticatedPrincipal,
     extract_client_ip,
     get_current_principal,
     require_permission,
 )
+from app.modules.notices.models import NoticeChannel
 from app.modules.notices.schemas import (
     BulkNoticeDispatchRequest,
     BulkNoticeDispatchResponse,
@@ -39,6 +41,11 @@ async def send_case_notice_endpoint(
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> NoticeResponse:
+    if (
+        NoticeChannel.COURIER in payload.channels or payload.courier is not None
+    ) and not principal.has_permission("courier:dispatch:assign"):
+        raise ForbiddenError("Missing required permission: courier:dispatch:assign")
+
     response = await create_and_stage_notice(
         db,
         case_id=case_id,
@@ -51,6 +58,7 @@ async def send_case_notice_endpoint(
         external_post_ref=payload.external_post_ref,
         actor=principal,
         ip_address=extract_client_ip(request),
+        courier=payload.courier,
     )
     enqueue_notice_dispatch(response.id, response.channels)
     return response
@@ -60,8 +68,10 @@ async def send_case_notice_endpoint(
 async def list_case_notices_endpoint(
     case_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    _: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> list[NoticeResponse]:
+    if principal.is_courier_vendor:
+        raise ForbiddenError("Courier vendors cannot access case notice ledgers.")
     return await list_case_notices(db, case_id)
 
 
@@ -74,6 +84,11 @@ async def bulk_dispatch_endpoint(
     payload: BulkNoticeDispatchRequest,
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> BulkNoticeDispatchResponse:
+    if (
+        NoticeChannel.COURIER in payload.channels or payload.courier is not None
+    ) and not principal.has_permission("courier:dispatch:assign"):
+        raise ForbiddenError("Missing required permission: courier:dispatch:assign")
+
     return enqueue_bulk_notice_dispatch(
         case_ids=payload.case_ids,
         template_code=payload.template_code,
@@ -83,4 +98,5 @@ async def bulk_dispatch_endpoint(
         channels=payload.channels,
         recipients_by_case=payload.recipients_by_case,
         actor=principal,
+        courier=payload.courier,
     )

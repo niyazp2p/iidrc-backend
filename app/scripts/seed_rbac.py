@@ -41,6 +41,11 @@ SYSTEM_ROLE_META: dict[RoleCode, tuple[str, RoleScope, str]] = {
         RoleScope.CASE_PARTY,
         "Borrower or opposite party accessing assigned case via Loan_ID and OTP.",
     ),
+    RoleCode.COURIER_VENDOR: (
+        "Courier Vendor",
+        RoleScope.CASE_PARTY,
+        "External legal-notice courier operator scoped strictly to assigned dispatches.",
+    ),
 }
 
 

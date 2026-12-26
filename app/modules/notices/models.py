@@ -24,6 +24,7 @@ class NoticeChannel(str, enum.Enum):
     EMAIL = "EMAIL"
     SMS = "SMS"
     WHATSAPP = "WHATSAPP"
+    COURIER = "COURIER"
 
 
 class NoticeDeliveryStatus(str, enum.Enum):

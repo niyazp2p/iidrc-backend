@@ -10,6 +10,7 @@ ROLE_ID_PREFIXES: dict[str, str] = {
     "CASE_MANAGER": "CM",
     "ARBITRATOR": "ARB",
     "CLAIMANT": "CL",
+    "COURIER_VENDOR": "VN",
 }
 
 _UPSERT_SEQ_SQL = text(
@@ -28,6 +29,10 @@ _UPSERT_SEQ_SQL = text(
 def format_staff_code(role_code: str, seq: int) -> str:
     prefix = ROLE_ID_PREFIXES.get(role_code.upper(), "STF")
     return f"IIDRC-{prefix}-{seq:03d}"
+
+
+def format_vendor_code(seq: int) -> str:
+    return f"IIDRC-VN-{seq:03d}"
 
 
 def format_case_number(year: int, seq: int) -> str:
@@ -64,6 +69,16 @@ async def next_staff_code(session: AsyncSession, role_code: str) -> str:
     prefix = ROLE_ID_PREFIXES.get(role_code.upper(), "STF")
     seq = await next_sequence_value(session, f"STAFF:{prefix}")
     return format_staff_code(role_code, seq)
+
+
+async def next_vendor_code(session: AsyncSession) -> str:
+    seq = await next_sequence_value(session, "VENDOR:ORG")
+    return format_vendor_code(seq)
+
+
+def next_vendor_code_sync(session: Session) -> str:
+    seq = next_sequence_value_sync(session, "VENDOR:ORG")
+    return format_vendor_code(seq)
 
 
 async def next_case_number(session: AsyncSession, year: int | None = None) -> str:

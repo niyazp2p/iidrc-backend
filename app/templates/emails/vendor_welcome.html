@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h2 style="margin: 0 0 12px 0; font-size: 20px; color: #111214;">
+  Welcome to the IIDRC ODR Courier Portal
+</h2>
+
+<p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #2b2d30;">
+  Hello {{ recipient_name }},
+</p>
+
+<p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #2b2d30;">
+  Your courier vendor operator account has been created for
+  <strong>{{ vendor_name }}</strong> (<code>{{ vendor_code }}</code>).
+  Use this portal to download assigned legal notice manifests, update AWB tracking
+  milestones, and upload court-admissible Proof of Delivery (POD) records.
+</p>
+
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%"
+       style="background-color: #faf9f6; border: 1px solid #e5e2dc; border-radius: 6px; margin: 20px 0;">
+  <tr>
+    <td style="padding: 16px 20px; font-size: 13px; line-height: 1.7; color: #111214;">
+      <div><strong>Vendor Code:</strong> {{ vendor_code }}</div>
+      <div><strong>Operator ID:</strong> {{ staff_code }}</div>
+      <div><strong>Login Email:</strong> {{ email }}</div>
+      <div><strong>Temporary Password:</strong> <code>{{ temporary_password }}</code></div>
+    </td>
+  </tr>
+</table>
+
+<p style="margin: 0 0 20px 0; font-size: 13px; line-height: 1.5; color: #55585d;">
+  For security, you will be prompted to change your temporary password on your first sign-in.
+  All borrower data and notice PDFs are strictly confidential legal communications governed by your NDA/DPA.
+</p>
+
+<p style="margin: 0 0 24px 0;">
+  <a href="{{ login_url }}"
+     style="display: inline-block; background-color: #111214; color: #faf9f6; text-decoration: none;
+            font-size: 14px; font-weight: 600; padding: 11px 22px; border-radius: 5px;
+            border-bottom: 2px solid #c8922b;">
+    Sign In to Vendor Portal
+  </a>
+</p>
+
+<p style="margin: 0; font-size: 12px; color: #6c7075;">
+  If you need assistance, contact <a href="mailto:{{ support_email }}" style="color: #c8922b;">{{ support_email }}</a>.
+</p>
+{% endblock %}

@@ -25,6 +25,7 @@ class RoleCode(str, Enum):
     ARBITRATOR = "ARBITRATOR"
     CLAIMANT = "CLAIMANT"
     RESPONDENT = "RESPONDENT"
+    COURIER_VENDOR = "COURIER_VENDOR"
 
 
 class ClientOrgRole(str, Enum):
@@ -120,6 +121,14 @@ PERMISSIONS_CATALOG: dict[str, str] = {
     "mis:reports:export": "Generate and export MIS reports",
     "invoicing:manage": "Create, view, and manage fee invoices & GST",
     "invoicing:override": "Override payment locks with mandatory reason",
+    # Courier Vendors & Physical Dispatch
+    "vendors:manage": "Onboard, edit, verify, activate, or suspend courier vendors",
+    "vendors:read": "View courier vendors and onboarding records",
+    "courier:dispatch:assign": "Assign physical notice dispatches to courier vendors",
+    "courier:dispatches:read:own": "View physical notice dispatches assigned to own vendor",
+    "courier:dispatches:update:own": "Update AWB and tracking status for own vendor dispatches",
+    "courier:pod:upload:own": "Upload court-admissible Proof of Delivery (POD) for own dispatches",
+    "courier:notice:download:own": "Download bound notice PDF for own assigned dispatches",
 }
 
 DEFAULT_ROLE_PERMISSIONS: dict[RoleCode, set[str]] = {
@@ -212,6 +221,12 @@ DEFAULT_ROLE_PERMISSIONS: dict[RoleCode, set[str]] = {
         "vault:docs:verify",
         "hearings:join",
     },
+    RoleCode.COURIER_VENDOR: {
+        "courier:dispatches:read:own",
+        "courier:dispatches:update:own",
+        "courier:pod:upload:own",
+        "courier:notice:download:own",
+    },
 }
 
 _CLIENT_VIEWER_PERMS: set[str] = {
@@ -263,6 +278,10 @@ class AuthenticatedPrincipal:
     client_org_is_active: bool = True
     client_org_name: str | None = None
     client_org_code: str | None = None
+    vendor_id: uuid.UUID | None = None
+    vendor_is_active: bool = True
+    vendor_code: str | None = None
+    vendor_name: str | None = None
     loan_id: str | None = None
     ip_address: str | None = None
     user_agent: str | None = None
@@ -300,6 +319,14 @@ class AuthenticatedPrincipal:
             if code in self.roles:
                 return code
         return next(iter(self.roles), "UNKNOWN")
+
+    @property
+    def is_courier_vendor(self) -> bool:
+        return (
+            not self.is_platform_staff
+            and self.vendor_id is not None
+            and RoleCode.COURIER_VENDOR.value in self.roles
+        )
 
     def has_permission(self, permission_code: str) -> bool:
         if self.is_super_admin:
@@ -355,6 +382,11 @@ async def get_current_principal(
         raise ForbiddenError(
             "Your organization account is currently inactive. Please contact IIDRC support.",
             code="ORG_INACTIVE",
+        )
+    if principal.vendor_id is not None and not principal.vendor_is_active:
+        raise ForbiddenError(
+            "Your courier vendor account is currently inactive. Please contact IIDRC support.",
+            code="VENDOR_INACTIVE",
         )
     if int(payload.get("ver", -1)) != principal.token_version:
         raise TokenRevokedError("Session invalidated due to security change or promotion.")
@@ -453,3 +485,20 @@ def ensure_can_access_case(
 def ensure_can_view_document(principal: AuthenticatedPrincipal, *, visibility: str) -> None:
     if visibility.upper() == "INTERNAL" and not principal.has_permission("vault:docs:read:internal"):
         raise ForbiddenError("Internal staff documents are not accessible to case parties.")
+
+def require_vendor_permission(permission_code: str):
+    """Restricts a route strictly to active, vendor-bound courier portal users."""
+
+    async def _dependency(
+        principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    ) -> AuthenticatedPrincipal:
+        if not principal.is_courier_vendor:
+            raise ForbiddenError(
+                "This endpoint is restricted to onboarded courier vendor operators.",
+                code="COURIER_VENDOR_REQUIRED",
+            )
+        if not principal.has_permission(permission_code):
+            raise ForbiddenError(f"Missing required vendor permission: {permission_code}")
+        return principal
+
+    return _dependency

@@ -32,6 +32,8 @@ from app.modules.vault import models as vault_models  # noqa: F401
 from app.modules.notices import models as notices_models  # noqa: F401
 from app.modules.hearings import models as hearings_models  # noqa: F401
 from app.modules.invoicing import models as invoicing_models  # noqa: F401
+from app.modules.invoicing import models as invoicing_models  # noqa: F401
+from app.modules.vendors import models as vendors_models  # noqa: F401
 
 config = context.config
 

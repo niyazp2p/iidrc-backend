@@ -58,6 +58,12 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UUID(as_uuid=True),ForeignKey("client_orgs.id", ondelete="SET NULL"), nullable=True, index=True
     )
     client_org_role: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    vendor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("courier_vendors.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     scope: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[str] = mapped_column(
