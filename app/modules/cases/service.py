@@ -113,9 +113,39 @@ async def _check_case_access(
             )
         ).scalar_one_or_none() is not None
 
+    is_assigned_arbitrator = False
+    arbitrator_vault_unlocked = False
+    if principal.has_any_role(RoleCode.ARBITRATOR):
+        from app.modules.arbitrators.models import (
+            ArbitratorAssignment,
+            ArbitratorAssignmentStatus,
+        )
+
+        arb_row = (
+            await db.execute(
+                select(ArbitratorAssignment.vault_unlocked)
+                .where(
+                    ArbitratorAssignment.case_id == case.id,
+                    ArbitratorAssignment.arbitrator_user_id == principal.user_id,
+                    ArbitratorAssignment.status.in_(
+                        [
+                            ArbitratorAssignmentStatus.INVITED,
+                            ArbitratorAssignmentStatus.ACCEPTED,
+                        ]
+                    ),
+                )
+                .limit(1)
+            )
+        ).one_or_none()
+        if arb_row is not None:
+            is_assigned_arbitrator = True
+            arbitrator_vault_unlocked = bool(arb_row[0])
+
     ensure_can_access_case(
         principal,
         is_assigned_manager=is_assigned_cm,
+        is_assigned_arbitrator=is_assigned_arbitrator,
+        arbitrator_vault_unlocked=arbitrator_vault_unlocked,
         claimant_org_id=case.claimant_org_id,
         case_loan_id=case.loan_id,
     )
@@ -622,6 +652,22 @@ async def list_cases(
                 filters.append(func.upper(Case.loan_id) == principal.loan_id.strip().upper())
             else:
                 return CaseListResponse(items=[], total=0, limit=limit, offset=offset)
+        elif principal.has_any_role(RoleCode.ARBITRATOR):
+            from app.modules.arbitrators.models import (
+                ArbitratorAssignment,
+                ArbitratorAssignmentStatus,
+            )
+
+            arb_subq = select(ArbitratorAssignment.case_id).where(
+                ArbitratorAssignment.arbitrator_user_id == principal.user_id,
+                ArbitratorAssignment.status.in_(
+                    [
+                        ArbitratorAssignmentStatus.INVITED,
+                        ArbitratorAssignmentStatus.ACCEPTED,
+                    ]
+                ),
+            )
+            filters.append(Case.id.in_(arb_subq))
         else:
             return CaseListResponse(items=[], total=0, limit=limit, offset=offset)
 
