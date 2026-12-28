@@ -56,6 +56,11 @@ class Notice(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         default=list,
         server_default=text("'[]'::jsonb"),
     )
+    vault_document_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("case_documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     external_post_ref: Mapped[str | None] = mapped_column(String(120), nullable=True)
     sent_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -66,6 +71,7 @@ class Notice(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         CheckConstraint("stage_no BETWEEN 1 AND 11", name="ck_notices_stage_range"),
         Index("ix_notices_case_stage_created", "case_id", "stage_no", text("created_at DESC")),
+        Index("ix_notices_vault_document_id", "vault_document_id"),
     )
 
 

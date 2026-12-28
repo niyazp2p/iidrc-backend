@@ -55,6 +55,10 @@ def format_folder_code(year: int, seq: int) -> str:
     return f"FLD-{year}-{seq:04d}"
 
 
+def format_bulk_notice_batch_code(year: int, seq: int) -> str:
+    return f"BNB-{year}-{seq:04d}"
+
+
 async def next_sequence_value(session: AsyncSession, sequence_key: str) -> int:
     result = await session.execute(_UPSERT_SEQ_SQL, {"sequence_key": sequence_key})
     return int(result.scalar_one())
@@ -121,3 +125,19 @@ def next_folder_code_sync(session: Session, year: int | None = None) -> str:
     yr = year or current_year_ist()
     seq = next_sequence_value_sync(session, f"FOLDER:{yr}")
     return format_folder_code(yr, seq)
+
+
+async def next_bulk_notice_batch_code(
+    session: AsyncSession, year: int | None = None
+) -> str:
+    yr = year or current_year_ist()
+    seq = await next_sequence_value(session, f"BULK_NOTICE:{yr}")
+    return format_bulk_notice_batch_code(yr, seq)
+
+
+def next_bulk_notice_batch_code_sync(
+    session: Session, year: int | None = None
+) -> str:
+    yr = year or current_year_ist()
+    seq = next_sequence_value_sync(session, f"BULK_NOTICE:{yr}")
+    return format_bulk_notice_batch_code(yr, seq)

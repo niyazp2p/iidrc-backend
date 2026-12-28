@@ -59,6 +59,7 @@ async def send_case_notice_endpoint(
         actor=principal,
         ip_address=extract_client_ip(request),
         courier=payload.courier,
+        vault_document_id=payload.vault_document_id,
     )
     enqueue_notice_dispatch(response.id, response.channels)
     return response

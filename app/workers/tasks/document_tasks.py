@@ -84,3 +84,42 @@ def verify_case_vault(
             return {"status": "scaffold", "case_id": case_id}
         except TRANSIENT_EXCEPTIONS as exc:
             raise self.retry(exc=exc, countdown=20 * (2 ** self.request.retries))
+
+
+@celery_app.task(
+    bind=True,
+    base=BaseIIDRCTask,
+    name="documents.split_bulk_notice_pdf",
+    job_type="BULK_NOTICE_SPLIT",
+    queue_name=QueueName.DOCUMENTS.value,
+    max_retries=2,
+    soft_time_limit=1200,
+    time_limit=1260,
+)
+def split_bulk_notice_pdf(
+    self: BaseIIDRCTask,
+    *,
+    batch_id: str,
+    **meta: Any,
+) -> dict[str, Any]:
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
+    lock_key = f"bulk_notice_split:{batch_id}"
+
+    with sync_distributed_lock(lock_key, ttl_seconds=1260) as acquired:
+        if not acquired:
+            logger.info(
+                f"Skipping duplicate bulk notice PDF split for batch {batch_id} (lock held)."
+            )
+            return {"status": "skipped_locked", "batch_id": batch_id}
+
+        try:
+            from app.modules.bulk_notices.split_service import (
+                split_and_verify_bulk_notice_sync,
+            )
+
+            return split_and_verify_bulk_notice_sync(
+                batch_id=batch_id,
+                job_id=task_id,
+            )
+        except TRANSIENT_EXCEPTIONS as exc:
+            raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))

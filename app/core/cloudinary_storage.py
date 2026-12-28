@@ -81,6 +81,10 @@ def build_import_folder(batch_code: str) -> str:
     return f"{settings.CLOUDINARY_ROOT_FOLDER}/imports/{batch_code}"
 
 
+def build_bulk_notice_folder(batch_code: str) -> str:
+    return f"{settings.CLOUDINARY_ROOT_FOLDER}/bulk_notices/{batch_code}"
+
+
 def build_brand_folder() -> str:
     return f"{settings.CLOUDINARY_ROOT_FOLDER}/brand"
 
@@ -184,6 +188,34 @@ def generate_signed_url(
     )
 
 
+def download_bytes_sync(
+    *,
+    public_id: str,
+    resource_type: str = "raw",
+    delivery_type: str = "authenticated",
+    timeout_seconds: float = 60.0,
+) -> bytes:
+    """Downloads exact bytes from a private/authenticated Cloudinary asset via a short-lived signed URL."""
+    url = generate_signed_url(
+        public_id=public_id,
+        resource_type=resource_type,
+        delivery_type=delivery_type,
+        as_attachment=True,
+    )
+    try:
+        with httpx.Client(timeout=timeout_seconds, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            return resp.content
+    except Exception as exc:
+        logger.exception(f"Cloudinary download failed for {public_id}")
+        raise StorageError("Unable to retrieve document bytes from storage.") from exc
+
+
+async def download_bytes_async(**kwargs) -> bytes:
+    return await run_in_threadpool(partial(download_bytes_sync, **kwargs))
+
+
 def verify_asset_integrity_sync(
     *,
     public_id: str,
@@ -192,21 +224,12 @@ def verify_asset_integrity_sync(
     delivery_type: str = "authenticated",
 ) -> tuple[bool, str, int]:
     """Downloads exact bytes and compares SHA-256 fingerprint against stored Vault hash."""
-    url = generate_signed_url(
+    raw = download_bytes_sync(
         public_id=public_id,
         resource_type=resource_type,
         delivery_type=delivery_type,
-        as_attachment=True,
+        timeout_seconds=30.0,
     )
-    try:
-        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            raw = resp.content
-    except Exception as exc:
-        logger.exception(f"Integrity verification download failed for {public_id}")
-        raise StorageError("Unable to retrieve document bytes for integrity check.") from exc
-
     computed = compute_bytes_sha256(raw)
     return verify_sha256_digest(expected_sha256, computed), computed, len(raw)
 

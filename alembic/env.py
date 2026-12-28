@@ -34,6 +34,7 @@ from app.modules.hearings import models as hearings_models  # noqa: F401
 from app.modules.invoicing import models as invoicing_models  # noqa: F401
 from app.modules.invoicing import models as invoicing_models  # noqa: F401
 from app.modules.vendors import models as vendors_models  # noqa: F401
+from app.modules.bulk_notices import models as bulk_notices_models  # noqa: F401
 
 config = context.config
 

@@ -61,7 +61,11 @@ class NoticeCreateRequest(BaseModel):
     )
     recipients: list[str] = Field(
         default_factory=list,
-        description="Recipient emails, phones, or handles to fan out across digital channels.",
+        description="Recipient emails and/or 10-15 digit phone numbers; routed strictly by channel.",
+    )
+    vault_document_id: UUID | None = Field(
+        default=None,
+        description="Optional Case Vault PDF document UUID to attach to Email and link in SMS/WhatsApp.",
     )
     external_post_ref: str | None = Field(default=None, max_length=120)
     courier: CourierDispatchConfig | None = None
@@ -148,6 +152,7 @@ class NoticeResponse(BaseModel):
     subject_header: str
     body_preview: str
     channels: list[str]
+    vault_document_id: UUID | None = None
     external_post_ref: str | None = None
     created_at: datetime
     deliveries: list[NoticeDeliveryResponse] = Field(default_factory=list)
