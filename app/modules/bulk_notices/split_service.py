@@ -19,8 +19,8 @@ from app.core.cloudinary_storage import (
 )
 from app.core.database import get_sync_db
 from app.core.logging import get_logger
+from app.core.model_registry import register_all_models
 from app.core.security import compute_bytes_sha256
-from app.core.time_utils import utcnow
 from app.modules.bulk_notices.models import (
     BulkNoticeBatch,
     BulkNoticeBatchStatus,
@@ -96,17 +96,49 @@ STAGE_DISPATCH_CATALOG: dict[int, dict[str, str]] = {
 
 DEFAULT_LOAN_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:loan\s*(?:account|a/?c)?\s*(?:no\.?|number|id)|lan)"
-        r"\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9/_-]{2,})",
+        r"\b(?:loan\s*(?:account|a/?c)?\s*(?:no\.?|number|id)|lan)"
+        r"(?:\s*[:.\-#]+\s*|\s+)([A-Z0-9][A-Z0-9/_-]{2,})",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:case\s*(?:no\.?|number|ref(?:erence)?\s*id)|ref\.?\s*no\.?)"
-        r"\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9/_-]{2,})",
+        r"\b(?:case\s*(?:no\.?|number|ref(?:erence)?\s*id)|ref\.?\s*no\.?)"
+        r"(?:\s*[:.\-#]+\s*|\s+)([A-Z0-9][A-Z0-9/_-]{2,})",
         re.IGNORECASE,
     ),
     re.compile(r"\b(IIDRC-\d{4}-\d{4,})\b", re.IGNORECASE),
 )
+
+_ID_STOPWORDS = {
+    "THE",
+    "AND",
+    "FOR",
+    "NOT",
+    "WAS",
+    "ARE",
+    "THIS",
+    "THAT",
+    "WITH",
+    "FROM",
+    "SHALL",
+    "HAVE",
+    "HAS",
+    "BEEN",
+    "UNDER",
+    "NUMBER",
+    "ACCOUNT",
+    "DETAILS",
+    "DATE",
+    "NAME",
+    "ADDRESS",
+    "BORROWER",
+    "NOTICE",
+    "COPY",
+    "PAGE",
+    "YES",
+    "NONE",
+    "NULL",
+    "N/A",
+}
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PHONE_RE = re.compile(r"^\+?\d{10,15}$")
@@ -343,7 +375,7 @@ def _extract_identifiers_from_text(
         for m in pat.finditer(text):
             raw = m.group(1) if m.groups() else m.group(0)
             norm = normalize_identifier(raw)
-            if len(norm) >= 3 and norm not in found:
+            if len(norm) >= 3 and norm not in _ID_STOPWORDS and norm not in found:
                 found.append(norm)
     return found
 
@@ -655,6 +687,7 @@ def split_and_verify_bulk_notice_sync(
     job_id: str | None = None,
 ) -> dict[str, Any]:
     """Splits master PDF, runs 6 security checks per slice, stages slices, and sets batch status."""
+    register_all_models()
     bid = uuid.UUID(str(batch_id))
     uploaded_public_ids: list[str] = []
 
@@ -803,10 +836,7 @@ def split_and_verify_bulk_notice_sync(
                 if len(bleed_hits) == 1 and primary_id:
                     sole_cand = by_id[next(iter(bleed_hits))]
                     if primary_id not in (sole_cand.norm_loan_id, sole_cand.norm_case_no):
-                        # Only flag if primary_id looks like another loan/case (staged or regex-matched)
-                        if primary_id in staged_refs or (
-                            custom_pattern is not None
-                        ):
+                        if primary_id in staged_refs or (custom_pattern is not None):
                             draft.extracted_loan_id = primary_id[:100]
                             draft.match_status = BulkNoticeMatchStatus.PAGE_BLEED.value
                             draft.warnings.append("PAGE_BLEED_CROSS_REF")
@@ -1039,10 +1069,14 @@ def split_and_verify_bulk_notice_sync(
                 ):
                     b.status = BulkNoticeBatchStatus.FAILED.value
                     b.error_message = str(exc)[:1000]
-                j = _lookup_job(err_session, job_id)
+                fallback_job_id = job_id or (str(b.job_id) if b is not None and b.job_id else None)
+                j = _lookup_job(err_session, fallback_job_id)
                 if j is not None:
-                    j.error_summary = str(exc)[:1000]
-                    j.last_error = str(exc)[:1000]
+                    j.error_summary = {
+                        "exception_type": type(exc).__name__,
+                        "message": str(exc)[:1000],
+                    }
+                    j.last_error = str(exc)[:2000]
                 err_session.commit()
         except Exception:
             logger.exception(f"Failed to record error status for batch {batch_id}")

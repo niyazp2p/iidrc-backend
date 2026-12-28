@@ -34,12 +34,14 @@ CELERY_TASK_ROUTES: dict[str, dict[str, str]] = {
     # Notices
     "notices.dispatch_multi_channel": {"queue": QueueName.EMAILS.value, "routing_key": QueueName.EMAILS.value},
     "notices.bulk_dispatch": {"queue": QueueName.EMAILS.value, "routing_key": QueueName.EMAILS.value},
+    "notices.dispatch_bulk_pdf_batch": {"queue": QueueName.EMAILS.value, "routing_key": QueueName.EMAILS.value},
     # Bulk Imports
     "imports.parse_and_validate_batch": {"queue": QueueName.IMPORTS.value, "routing_key": QueueName.IMPORTS.value},
     "imports.confirm_and_create_cases": {"queue": QueueName.IMPORTS.value, "routing_key": QueueName.IMPORTS.value},
     # Documents / Case Vault
     "documents.process_bulk_zip": {"queue": QueueName.DOCUMENTS.value, "routing_key": QueueName.DOCUMENTS.value},
     "documents.verify_case_vault": {"queue": QueueName.DOCUMENTS.value, "routing_key": QueueName.DOCUMENTS.value},
+    "documents.split_bulk_notice_pdf": {"queue": QueueName.DOCUMENTS.value, "routing_key": QueueName.DOCUMENTS.value},
     # PDFs & Exports
     "pdf.generate_invoice_pdf": {"queue": QueueName.REPORTS.value, "routing_key": QueueName.REPORTS.value},
     "pdf.generate_mis_export": {"queue": QueueName.REPORTS.value, "routing_key": QueueName.REPORTS.value},

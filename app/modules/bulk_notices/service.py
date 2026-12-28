@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import re
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ from app.core.config import settings
 from app.core.database import get_sync_db
 from app.core.id_generator import next_bulk_notice_batch_code
 from app.core.logging import get_logger
+from app.core.model_registry import register_all_models
 from app.core.rbac import AuthenticatedPrincipal
 from app.core.security import compute_bytes_sha256
 from app.core.time_utils import utcnow
@@ -40,7 +42,6 @@ from app.modules.bulk_notices.split_service import (
     extract_party_contacts,
     find_primary_respondent,
     is_pdf_bytes,
-    recompute_batch_counts_sync,
 )
 from app.modules.cases.models import Case, CaseParty, CaseStatus
 from app.modules.jobs.models import BackgroundJob, JobStatus
@@ -95,6 +96,28 @@ def _extract_address_dict(raw_address: object) -> dict[str, Any]:
     if isinstance(raw_address, str) and raw_address.strip():
         return {"line1": raw_address.strip()}
     return {}
+
+
+def _coerce_error_summary(value: Any) -> str | None:
+    """Normalizes JSONB dict/string job error_summary into str | None for API responses."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value[:1000]
+    if isinstance(value, dict):
+        exc_type = value.get("exception_type")
+        msg = value.get("message") or value.get("detail") or value.get("error")
+        if exc_type and msg:
+            return f"{exc_type}: {msg}"[:1000]
+        if msg:
+            return str(msg)[:1000]
+        if exc_type:
+            return str(exc_type)[:1000]
+        try:
+            return json.dumps(value)[:1000]
+        except Exception:
+            return str(value)[:1000]
+    return str(value)[:1000]
 
 
 def _enforce_batch_access(batch: BulkNoticeBatch, principal: AuthenticatedPrincipal) -> None:
@@ -157,7 +180,7 @@ def _serialize_batch(batch: BulkNoticeBatch, job: BackgroundJob | None = None) -
                 "processed_count": job.processed_count,
                 "success_count": job.success_count,
                 "failed_count": job.failed_count,
-                "error_summary": job.error_summary,
+                "error_summary": _coerce_error_summary(job.error_summary),
             }
             if job is not None
             else None
@@ -1178,332 +1201,358 @@ def dispatch_bulk_notice_batch_sync(
     job_id: str | None = None,
 ) -> dict[str, Any]:
     """Promotes verified PDF slices into Case Vault (zero re-upload), creates Notices with strict channel routing, and queues digital delivery post-commit."""
+    register_all_models()
     bid = uuid.UUID(str(batch_id))
     notices_to_enqueue: list[tuple[str, list[str]]] = []
     purge_staging_path: str | None = None
     purge_public_id: str | None = None
     should_purge_master = False
 
-    with get_sync_db() as session:
-        batch = session.get(BulkNoticeBatch, bid)
-        if batch is None:
-            return {"status": "not_found", "batch_id": batch_id}
+    try:
+        with get_sync_db() as session:
+            batch = session.get(BulkNoticeBatch, bid)
+            if batch is None:
+                return {"status": "not_found", "batch_id": batch_id}
 
-        if batch.status in (
-            BulkNoticeBatchStatus.COMPLETED.value,
-            BulkNoticeBatchStatus.PARTIAL.value,
-        ):
-            return {
-                "status": "already_completed",
-                "batch_id": batch_id,
-                "dispatched_count": batch.dispatched_count,
-                "failed_count": batch.failed_count,
-            }
+            if batch.status in (
+                BulkNoticeBatchStatus.COMPLETED.value,
+                BulkNoticeBatchStatus.PARTIAL.value,
+            ):
+                return {
+                    "status": "already_completed",
+                    "batch_id": batch_id,
+                    "dispatched_count": batch.dispatched_count,
+                    "failed_count": batch.failed_count,
+                }
 
-        job = _lookup_job(session, job_id or (str(batch.job_id) if batch.job_id else None))
-        batch_channels = [NoticeChannel(c) for c in (batch.channels or [])]
-        digital_channels = [c for c in batch_channels if c != NoticeChannel.COURIER]
-        use_courier = NoticeChannel.COURIER in batch_channels
+            job = _lookup_job(session, job_id or (str(batch.job_id) if batch.job_id else None))
+            batch_channels = [NoticeChannel(c) for c in (batch.channels or [])]
+            digital_channels = [c for c in batch_channels if c != NoticeChannel.COURIER]
+            use_courier = NoticeChannel.COURIER in batch_channels
 
-        vendor: CourierVendor | None = None
-        if use_courier:
-            cfg = batch.courier_config or {}
-            vendor_id_raw = cfg.get("vendor_id")
-            if vendor_id_raw:
-                vendor = session.get(CourierVendor, uuid.UUID(str(vendor_id_raw)))
-            if vendor is None or vendor.status != VendorStatus.ACTIVE.value:
-                batch.status = BulkNoticeBatchStatus.FAILED.value
-                batch.error_message = "Configured courier vendor is missing or no longer ACTIVE."
-                session.commit()
-                return {"status": "failed", "reason": batch.error_message}
+            vendor: CourierVendor | None = None
+            if use_courier:
+                cfg = batch.courier_config or {}
+                vendor_id_raw = cfg.get("vendor_id")
+                if vendor_id_raw:
+                    vendor = session.get(CourierVendor, uuid.UUID(str(vendor_id_raw)))
+                if vendor is None or vendor.status != VendorStatus.ACTIVE.value:
+                    batch.status = BulkNoticeBatchStatus.FAILED.value
+                    batch.error_message = "Configured courier vendor is missing or no longer ACTIVE."
+                    session.commit()
+                    return {"status": "failed", "reason": batch.error_message}
 
-        items = (
-            session.execute(
-                select(BulkNoticeItem)
-                .where(BulkNoticeItem.batch_id == batch.id)
-                .order_by(BulkNoticeItem.slice_index.asc())
-            )
-            .scalars()
-            .all()
-        )
-
-        eligible_items: list[BulkNoticeItem] = []
-        for it in items:
-            if it.dispatch_status == BulkNoticeDispatchStatus.DISPATCHED.value:
-                continue
-            if it.is_skipped or it.match_status != BulkNoticeMatchStatus.READY.value:
-                it.dispatch_status = BulkNoticeDispatchStatus.SKIPPED.value
-                continue
-            eligible_items.append(it)
-
-        if job is not None:
-            job.total_count = len(eligible_items)
-            job.processed_count = 0
-            job.progress_pct = 5
-            session.flush()
-
-        dispatched = int(batch.dispatched_count or 0)
-        failed = 0
-
-        for idx, it in enumerate(eligible_items, start=1):
-            if it.matched_case_id is None:
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = "No matched_case_id on READY slice."
-                failed += 1
-                continue
-
-            # Re-verify live Case & VaultLock right before promotion
-            case = session.get(Case, it.matched_case_id)
-            if case is None or case.is_deleted:
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = "Target case no longer exists or was deleted."
-                failed += 1
-                continue
-
-            if case.status != CaseStatus.REGISTERED.value:
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = f"Target case status changed to '{case.status}'."
-                failed += 1
-                continue
-
-            has_lock = (
-                session.execute(select(VaultLock.id).where(VaultLock.case_id == case.id))
-                .scalar_one_or_none()
-            )
-            if has_lock is not None:
-                it.match_status = BulkNoticeMatchStatus.VAULT_LOCKED.value
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = "Case Vault was locked before dispatch."
-                failed += 1
-                continue
-
-            parties = (
-                session.execute(select(CaseParty).where(CaseParty.case_id == case.id))
+            items = (
+                session.execute(
+                    select(BulkNoticeItem)
+                    .where(BulkNoticeItem.batch_id == batch.id)
+                    .order_by(BulkNoticeItem.slice_index.asc())
+                )
                 .scalars()
                 .all()
             )
-            respondent = find_primary_respondent(parties)
-            resp_name, emails, phones = extract_party_contacts(respondent)
 
-            # Strictly route email -> EMAIL and phone -> SMS / WHATSAPP
-            channel_targets: list[tuple[NoticeChannel, str]] = []
-            seen_targets: set[tuple[NoticeChannel, str]] = set()
-            for ch in digital_channels:
-                candidates = emails if ch == NoticeChannel.EMAIL else phones
-                for addr in candidates:
-                    key = (ch, addr)
-                    if key not in seen_targets:
-                        seen_targets.add(key)
-                        channel_targets.append(key)
+            eligible_items: list[BulkNoticeItem] = []
+            for it in items:
+                if it.dispatch_status == BulkNoticeDispatchStatus.DISPATCHED.value:
+                    continue
+                if it.is_skipped or it.match_status != BulkNoticeMatchStatus.READY.value:
+                    it.dispatch_status = BulkNoticeDispatchStatus.SKIPPED.value
+                    continue
+                eligible_items.append(it)
 
-            if not channel_targets and not (use_courier and vendor is not None):
-                it.match_status = BulkNoticeMatchStatus.NO_CONTACTS.value
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = (
-                    "No valid Email/Phone contacts matched the selected digital channels."
+            if job is not None:
+                job.total_count = len(eligible_items)
+                job.processed_count = 0
+                job.progress_pct = 5
+                session.flush()
+
+            dispatched = int(batch.dispatched_count or 0)
+            failed = 0
+
+            for idx, it in enumerate(eligible_items, start=1):
+                if it.matched_case_id is None:
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = "No matched_case_id on READY slice."
+                    failed += 1
+                    continue
+
+                # Re-verify live Case & VaultLock right before promotion
+                case = session.get(Case, it.matched_case_id)
+                if case is None or case.is_deleted:
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = "Target case no longer exists or was deleted."
+                    failed += 1
+                    continue
+
+                if case.status != CaseStatus.REGISTERED.value:
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = f"Target case status changed to '{case.status}'."
+                    failed += 1
+                    continue
+
+                has_lock = (
+                    session.execute(select(VaultLock.id).where(VaultLock.case_id == case.id))
+                    .scalar_one_or_none()
                 )
-                failed += 1
-                continue
+                if has_lock is not None:
+                    it.match_status = BulkNoticeMatchStatus.VAULT_LOCKED.value
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = "Case Vault was locked before dispatch."
+                    failed += 1
+                    continue
 
-            try:
-                created_notice_id: uuid.UUID | None = None
-                created_digital_values: list[str] = []
+                parties = (
+                    session.execute(select(CaseParty).where(CaseParty.case_id == case.id))
+                    .scalars()
+                    .all()
+                )
+                respondent = find_primary_respondent(parties)
+                resp_name, emails, phones = extract_party_contacts(respondent)
 
-                with session.begin_nested():
-                    # 1. Zero-reupload promotion into Case Vault
-                    existing_ver = int(
-                        session.execute(
-                            select(func.coalesce(func.max(CaseDocument.version_no), 0)).where(
-                                CaseDocument.case_id == case.id,
-                                CaseDocument.stage_no == batch.stage_no,
-                                CaseDocument.doc_type == batch.doc_type,
-                            )
-                        ).scalar_one()
-                        or 0
+                # Strictly route email -> EMAIL and phone -> SMS / WHATSAPP
+                channel_targets: list[tuple[NoticeChannel, str]] = []
+                seen_targets: set[tuple[NoticeChannel, str]] = set()
+                for ch in digital_channels:
+                    candidates = emails if ch == NoticeChannel.EMAIL else phones
+                    for addr in candidates:
+                        key = (ch, addr)
+                        if key not in seen_targets:
+                            seen_targets.add(key)
+                            channel_targets.append(key)
+
+                if not channel_targets and not (use_courier and vendor is not None):
+                    it.match_status = BulkNoticeMatchStatus.NO_CONTACTS.value
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = (
+                        "No valid Email/Phone contacts matched the selected digital channels."
                     )
-                    version_no = existing_ver + 1
-                    safe_ref = sanitize_filename(
-                        str(getattr(case, "loan_id", None) or case.case_no)
-                    )
-                    doc_filename = (
-                        f"{batch.doc_type}_{safe_ref}_S{batch.stage_no:02d}_v{version_no}.pdf"
-                    )[:255]
+                    failed += 1
+                    continue
 
-                    vault_doc = CaseDocument(
-                        case_id=case.id,
-                        stage_no=batch.stage_no,
-                        doc_type=batch.doc_type,
-                        visibility=DocumentVisibility.SHARED_WITH_PARTIES,
-                        version_no=version_no,
-                        original_filename=doc_filename,
-                        mime_type="application/pdf",
-                        file_size_bytes=it.slice_bytes,
-                        cloudinary_public_id=it.slice_storage_public_id,
-                        secure_url=it.slice_secure_url,
-                        sha256_hash=it.slice_sha256,
-                        uploaded_by_id=batch.confirmed_by_id,
-                        is_locked=False,
-                    )
-                    session.add(vault_doc)
-                    session.flush()
+                try:
+                    created_notice_id: uuid.UUID | None = None
+                    created_digital_values: list[str] = []
 
-                    # 2. Personalize subject/body & create Notice linked to Vault PDF
-                    ctx = {
-                        "loan_id": str(getattr(case, "loan_id", None) or case.case_no),
-                        "case_no": str(case.case_no),
-                        "borrower_name": resp_name or "Borrower",
-                        "stage_no": f"{batch.stage_no:02d}",
-                    }
-                    subject = _render_placeholders(batch.subject_header or "", ctx)[:255]
-                    body = _render_placeholders(batch.body_preview or "", ctx)
-
-                    active_channels: list[str] = []
-                    for ch, _ in channel_targets:
-                        if ch.value not in active_channels:
-                            active_channels.append(ch.value)
-                    if use_courier and vendor is not None:
-                        active_channels.append(NoticeChannel.COURIER.value)
-
-                    notice = Notice(
-                        case_id=case.id,
-                        stage_no=batch.stage_no,
-                        template_code=(batch.template_code or f"STAGE_{batch.stage_no:02d}_NOTICE")[:64],
-                        subject_header=subject,
-                        body_preview=body,
-                        channels=active_channels,
-                        vault_document_id=vault_doc.id,
-                        sent_by_id=batch.confirmed_by_id,
-                    )
-                    session.add(notice)
-                    session.flush()
-
-                    # 3. Create strictly channel-routed NoticeDelivery rows
-                    for ch, addr in channel_targets:
-                        session.add(
-                            NoticeDelivery(
-                                notice_id=notice.id,
-                                channel=ch,
-                                recipient_address=addr[:255],
-                                status=NoticeDeliveryStatus.QUEUED,
-                            )
+                    with session.begin_nested():
+                        # 1. Zero-reupload promotion into Case Vault
+                        existing_ver = int(
+                            session.execute(
+                                select(func.coalesce(func.max(CaseDocument.version_no), 0)).where(
+                                    CaseDocument.case_id == case.id,
+                                    CaseDocument.stage_no == batch.stage_no,
+                                    CaseDocument.doc_type == batch.doc_type,
+                                )
+                            ).scalar_one()
+                            or 0
                         )
-                        if ch.value not in created_digital_values:
-                            created_digital_values.append(ch.value)
-
-                    # 4. Stage physical CourierDispatch if COURIER requested
-                    if use_courier and vendor is not None:
-                        cfg = batch.courier_config or {}
-                        ref_no = str(getattr(case, "case_no", None) or case.id)[:64]
-                        courier_label = f"{vendor.vendor_code}:{ref_no}"[:255]
-                        session.add(
-                            NoticeDelivery(
-                                notice_id=notice.id,
-                                channel=NoticeChannel.COURIER,
-                                recipient_address=courier_label,
-                                status=NoticeDeliveryStatus.QUEUED,
-                            )
+                        version_no = existing_ver + 1
+                        safe_ref = sanitize_filename(
+                            str(getattr(case, "loan_id", None) or case.case_no)
                         )
-                        raw_addr = (
-                            getattr(respondent, "address", None)
-                            or getattr(respondent, "postal_address", None)
-                            if respondent is not None
-                            else None
-                        )
-                        addr_dict = _extract_address_dict(raw_addr)
-                        pin = getattr(respondent, "pincode", None) if respondent is not None else None
-                        if pin and "pincode" not in addr_dict:
-                            addr_dict["pincode"] = str(pin).strip()
+                        doc_filename = (
+                            f"{batch.doc_type}_{safe_ref}_S{batch.stage_no:02d}_v{version_no}.pdf"
+                        )[:255]
 
-                        recip_phone = phones[0] if phones else None
-                        dispatch = CourierDispatch(
-                            notice_id=notice.id,
+                        vault_doc = CaseDocument(
                             case_id=case.id,
                             stage_no=batch.stage_no,
-                            vendor_id=vendor.id,
-                            provider_type=str(cfg.get("provider_type", "MANUAL_VENDOR")),
-                            service_mode=str(cfg.get("service_mode", "PRIVATE")),
-                            reference_number=ref_no,
-                            loan_id_snapshot=getattr(case, "loan_id", None),
-                            notice_doc_id=vault_doc.id,
-                            recipient_name_snapshot=(
-                                resp_name or f"Borrower ({getattr(case, 'loan_id', None) or case.case_no})"
-                            )[:160],
-                            recipient_phone_snapshot=recip_phone[:32] if recip_phone else None,
-                            recipient_address_snapshot=addr_dict,
-                            status=CourierDispatchStatus.ASSIGNED.value,
-                            assigned_by_id=batch.confirmed_by_id,
+                            doc_type=batch.doc_type,
+                            visibility=DocumentVisibility.SHARED_WITH_PARTIES,
+                            version_no=version_no,
+                            original_filename=doc_filename,
+                            mime_type="application/pdf",
+                            file_size_bytes=it.slice_bytes,
+                            cloudinary_public_id=it.slice_storage_public_id,
+                            secure_url=it.slice_secure_url,
+                            sha256_hash=it.slice_sha256,
+                            uploaded_by_id=batch.confirmed_by_id,
+                            is_locked=False,
                         )
-                        session.add(dispatch)
+                        session.add(vault_doc)
                         session.flush()
-                        session.add(
-                            CourierTrackingEvent(
-                                dispatch_id=dispatch.id,
-                                status=CourierDispatchStatus.ASSIGNED.value,
-                                remarks=(
-                                    f"Bulk notice batch {batch.batch_code} assigned to "
-                                    f"{vendor.brand_name or vendor.legal_entity_name} ({vendor.vendor_code})."
-                                ),
-                                recorded_by_id=batch.confirmed_by_id,
-                            )
+
+                        # 2. Personalize subject/body & create Notice linked to Vault PDF
+                        ctx = {
+                            "loan_id": str(getattr(case, "loan_id", None) or case.case_no),
+                            "case_no": str(case.case_no),
+                            "borrower_name": resp_name or "Borrower",
+                            "stage_no": f"{batch.stage_no:02d}",
+                        }
+                        subject = _render_placeholders(batch.subject_header or "", ctx)[:255]
+                        body = _render_placeholders(batch.body_preview or "", ctx)
+
+                        active_channels: list[str] = []
+                        for ch, _ in channel_targets:
+                            if ch.value not in active_channels:
+                                active_channels.append(ch.value)
+                        if use_courier and vendor is not None:
+                            active_channels.append(NoticeChannel.COURIER.value)
+
+                        notice = Notice(
+                            case_id=case.id,
+                            stage_no=batch.stage_no,
+                            template_code=(batch.template_code or f"STAGE_{batch.stage_no:02d}_NOTICE")[:64],
+                            subject_header=subject,
+                            body_preview=body,
+                            channels=active_channels,
+                            vault_document_id=vault_doc.id,
+                            sent_by_id=batch.confirmed_by_id,
                         )
+                        session.add(notice)
+                        session.flush()
 
-                    it.vault_document_id = vault_doc.id
-                    it.notice_id = notice.id
-                    it.dispatch_status = BulkNoticeDispatchStatus.DISPATCHED.value
-                    it.error_message = None
+                        # 3. Create strictly channel-routed NoticeDelivery rows
+                        for ch, addr in channel_targets:
+                            session.add(
+                                NoticeDelivery(
+                                    notice_id=notice.id,
+                                    channel=ch,
+                                    recipient_address=addr[:255],
+                                    status=NoticeDeliveryStatus.QUEUED,
+                                )
+                            )
+                            if ch.value not in created_digital_values:
+                                created_digital_values.append(ch.value)
 
-                    created_notice_id = notice.id
+                        # 4. Stage physical CourierDispatch if COURIER requested
+                        if use_courier and vendor is not None:
+                            cfg = batch.courier_config or {}
+                            ref_no = str(getattr(case, "case_no", None) or case.id)[:64]
+                            courier_label = f"{vendor.vendor_code}:{ref_no}"[:255]
+                            session.add(
+                                NoticeDelivery(
+                                    notice_id=notice.id,
+                                    channel=NoticeChannel.COURIER,
+                                    recipient_address=courier_label,
+                                    status=NoticeDeliveryStatus.QUEUED,
+                                )
+                            )
+                            raw_addr = (
+                                getattr(respondent, "address", None)
+                                or getattr(respondent, "postal_address", None)
+                                if respondent is not None
+                                else None
+                            )
+                            addr_dict = _extract_address_dict(raw_addr)
+                            pin = getattr(respondent, "pincode", None) if respondent is not None else None
+                            if pin and "pincode" not in addr_dict:
+                                addr_dict["pincode"] = str(pin).strip()
 
-                if created_notice_id is not None and created_digital_values:
-                    notices_to_enqueue.append((str(created_notice_id), created_digital_values))
-                dispatched += 1
+                            recip_phone = phones[0] if phones else None
+                            dispatch = CourierDispatch(
+                                notice_id=notice.id,
+                                case_id=case.id,
+                                stage_no=batch.stage_no,
+                                vendor_id=vendor.id,
+                                provider_type=str(cfg.get("provider_type", "MANUAL_VENDOR")),
+                                service_mode=str(cfg.get("service_mode", "PRIVATE")),
+                                reference_number=ref_no,
+                                loan_id_snapshot=getattr(case, "loan_id", None),
+                                notice_doc_id=vault_doc.id,
+                                recipient_name_snapshot=(
+                                    resp_name or f"Borrower ({getattr(case, 'loan_id', None) or case.case_no})"
+                                )[:160],
+                                recipient_phone_snapshot=recip_phone[:32] if recip_phone else None,
+                                recipient_address_snapshot=addr_dict,
+                                status=CourierDispatchStatus.ASSIGNED.value,
+                                assigned_by_id=batch.confirmed_by_id,
+                            )
+                            session.add(dispatch)
+                            session.flush()
+                            session.add(
+                                CourierTrackingEvent(
+                                    dispatch_id=dispatch.id,
+                                    status=CourierDispatchStatus.ASSIGNED.value,
+                                    remarks=(
+                                        f"Bulk notice batch {batch.batch_code} assigned to "
+                                        f"{vendor.brand_name or vendor.legal_entity_name} ({vendor.vendor_code})."
+                                    ),
+                                    recorded_by_id=batch.confirmed_by_id,
+                                )
+                            )
 
-            except Exception as exc:
-                logger.exception(
-                    f"Gate 2 dispatch failed for batch {batch.batch_code} slice #{it.slice_index}"
-                )
-                it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
-                it.error_message = str(exc)[:1000]
-                failed += 1
+                        it.vault_document_id = vault_doc.id
+                        it.notice_id = notice.id
+                        it.dispatch_status = BulkNoticeDispatchStatus.DISPATCHED.value
+                        it.error_message = None
 
-            if job is not None and (idx % 5 == 0 or idx == len(eligible_items)):
-                job.processed_count = idx
-                job.progress_pct = min(98, 5 + int(93 * idx / max(1, len(eligible_items))))
+                        created_notice_id = notice.id
 
-        batch.dispatched_count = dispatched
-        batch.failed_count = failed
-        if dispatched > 0 and failed == 0:
-            batch.status = BulkNoticeBatchStatus.COMPLETED.value
-            should_purge_master = batch.master_purged_at is None
-        elif dispatched > 0 and failed > 0:
-            batch.status = BulkNoticeBatchStatus.PARTIAL.value
-            should_purge_master = batch.master_purged_at is None
-        else:
-            batch.status = BulkNoticeBatchStatus.FAILED.value
-            if not eligible_items:
-                batch.error_message = "No eligible READY slices found to dispatch."
+                    if created_notice_id is not None and created_digital_values:
+                        notices_to_enqueue.append((str(created_notice_id), created_digital_values))
+                    dispatched += 1
 
-        if should_purge_master:
-            purge_staging_path = batch.master_staging_path
-            purge_public_id = batch.master_storage_public_id
+                except Exception as exc:
+                    logger.exception(
+                        f"Gate 2 dispatch failed for batch {batch.batch_code} slice #{it.slice_index}"
+                    )
+                    it.dispatch_status = BulkNoticeDispatchStatus.FAILED.value
+                    it.error_message = str(exc)[:1000]
+                    failed += 1
 
-        summary = {
-            "status": batch.status,
-            "batch_id": str(batch.id),
-            "batch_code": batch.batch_code,
-            "dispatched_count": dispatched,
-            "failed_count": failed,
-            "queued_digital_notices": len(notices_to_enqueue),
-        }
-        if job is not None:
-            job.processed_count = len(eligible_items)
-            job.success_count = dispatched
-            job.failed_count = failed
-            job.progress_pct = 100
-            job.result_summary = summary
+                if job is not None and (idx % 5 == 0 or idx == len(eligible_items)):
+                    job.processed_count = idx
+                    job.progress_pct = min(98, 5 + int(93 * idx / max(1, len(eligible_items))))
 
-        # Strict commit-before-dispatch
-        session.commit()
+            batch.dispatched_count = dispatched
+            batch.failed_count = failed
+            if dispatched > 0 and failed == 0:
+                batch.status = BulkNoticeBatchStatus.COMPLETED.value
+                should_purge_master = batch.master_purged_at is None
+            elif dispatched > 0 and failed > 0:
+                batch.status = BulkNoticeBatchStatus.PARTIAL.value
+                should_purge_master = batch.master_purged_at is None
+            else:
+                batch.status = BulkNoticeBatchStatus.FAILED.value
+                if not eligible_items:
+                    batch.error_message = "No eligible READY slices found to dispatch."
+
+            if should_purge_master:
+                purge_staging_path = batch.master_staging_path
+                purge_public_id = batch.master_storage_public_id
+
+            summary = {
+                "status": batch.status,
+                "batch_id": str(batch.id),
+                "batch_code": batch.batch_code,
+                "dispatched_count": dispatched,
+                "failed_count": failed,
+                "queued_digital_notices": len(notices_to_enqueue),
+            }
+            if job is not None:
+                job.processed_count = len(eligible_items)
+                job.success_count = dispatched
+                job.failed_count = failed
+                job.progress_pct = 100
+                job.result_summary = summary
+
+            # Strict commit-before-dispatch
+            session.commit()
+
+    except Exception as exc:
+        logger.exception(f"Gate 2 bulk notice dispatch failed for batch {batch_id}")
+        try:
+            with get_sync_db() as err_session:
+                b = err_session.get(BulkNoticeBatch, bid)
+                if b is not None and b.status not in (
+                    BulkNoticeBatchStatus.COMPLETED.value,
+                    BulkNoticeBatchStatus.PARTIAL.value,
+                ):
+                    b.status = BulkNoticeBatchStatus.FAILED.value
+                    b.error_message = str(exc)[:1000]
+                fallback_job_id = job_id or (str(b.job_id) if b is not None and b.job_id else None)
+                j = _lookup_job(err_session, fallback_job_id)
+                if j is not None:
+                    j.error_summary = {
+                        "exception_type": type(exc).__name__,
+                        "message": str(exc)[:1000],
+                    }
+                    j.last_error = str(exc)[:2000]
+                err_session.commit()
+        except Exception:
+            logger.exception(f"Failed to record Gate 2 error status for batch {batch_id}")
+        raise
 
     # Fan out individual multi-channel delivery tasks AFTER DB commit
     for notice_id_str, d_channels in notices_to_enqueue:

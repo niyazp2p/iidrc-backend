@@ -8,6 +8,7 @@ from app.core.cloudinary_storage import configure_cloudinary
 from app.core.config import settings
 from app.core.database import sync_engine
 from app.core.logging import configure_logging, get_logger
+from app.core.model_registry import register_all_models
 from app.workers.queues import CELERY_QUEUES, CELERY_TASK_ROUTES, QueueName
 
 logger = get_logger("app.workers")
@@ -110,17 +111,23 @@ def create_celery_app() -> Celery:
 
 
 celery_app = create_celery_app()
+register_all_models()
 
 
 @worker_process_init.connect
 def _on_worker_process_init(**kwargs) -> None:
-    """Disposes inherited DB sockets after prefork and initializes logging/Cloudinary."""
+    """Disposes inherited DB sockets after prefork and initializes logging/models/Cloudinary."""
     configure_logging()
     sync_engine.dispose(close=False)
+    register_all_models()
     configure_cloudinary()
-    logger.info("Celery worker process initialized (fresh DB pool + Cloudinary configured).")
+    logger.info("Celery worker process initialized (fresh DB pool + models + Cloudinary configured).")
 
 
 @worker_ready.connect
 def _on_worker_ready(**kwargs) -> None:
+    """Ensures solo-pool workers also configure logging, ORM models, and Cloudinary."""
+    configure_logging()
+    register_all_models()
+    configure_cloudinary()
     logger.info(f"IIDRC Celery worker ready [env={settings.ENVIRONMENT}, tz={settings.TIMEZONE}].")
