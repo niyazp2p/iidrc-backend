@@ -57,6 +57,7 @@ from app.modules.case_imports.schemas import (
     ImportRowResponse,
     OrgBulkRequestResubmitResponse,
     RevalidateResponse,
+    CaseImportIntakeMode,
 )
 
 router = APIRouter(prefix="/case-imports", tags=["Case Imports"])
@@ -121,6 +122,7 @@ async def download_import_template(
 async def upload_import_batch(
     file: UploadFile = File(...),
     client_org_id: uuid.UUID | None = Form(default=None),
+    intake_mode: CaseImportIntakeMode = Form(default=CaseImportIntakeMode.FULL_CASE),
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(require_permission("imports:batch:upload")),
     meta: RequestMeta = Depends(get_request_meta),
@@ -132,6 +134,7 @@ async def upload_import_batch(
         file_name=file.filename or "import.xlsx",
         file_bytes=file_bytes,
         client_org_id=client_org_id,
+        intake_mode=intake_mode,
         meta=meta,
     )
 

@@ -546,7 +546,15 @@ def enqueue_bulk_notice_dispatch(
 
 
 def dispatch_notice_deliveries_sync(session, *, notice_id: uuid.UUID) -> dict:
-    """Worker bridge: dispatches digital channels only; attaches Vault PDF to live Resend emails."""
+    """Worker bridge: dispatches digital channels only; attaches Vault PDF to live Resend emails and retries 429/5xx."""
+    from app.modules.mail_merge.channel_adapters import (
+        TransientDispatchError,
+        extract_retry_after_seconds,
+        is_retryable_resend_error,
+        send_sms_sync,
+        send_whatsapp_sync,
+    )
+
     notice = session.get(Notice, notice_id)
     if notice is None:
         return {"status": "not_found", "notice_id": str(notice_id)}
@@ -639,6 +647,7 @@ def dispatch_notice_deliveries_sync(session, *, notice_id: uuid.UUID) -> dict:
     sent_count = 0
     demo_count = 0
     failed_count = 0
+    transient_exc: TransientDispatchError | None = None
 
     for d in pending:
         if d.channel == NoticeChannel.EMAIL:
@@ -690,6 +699,15 @@ def dispatch_notice_deliveries_sync(session, *, notice_id: uuid.UUID) -> dict:
                     d.error_message = None
                     sent_count += 1
                 except Exception as exc:
+                    if is_retryable_resend_error(exc):
+                        transient_exc = TransientDispatchError(
+                            str(exc)[:400],
+                            retry_after_seconds=extract_retry_after_seconds(exc),
+                        )
+                        logger.warning(
+                            f"Retryable Resend error for notice {notice.id} -> {d.recipient_address}: {exc}"
+                        )
+                        continue
                     logger.exception(
                         f"Resend dispatch failed for notice {notice.id} -> {d.recipient_address}"
                     )
@@ -707,39 +725,52 @@ def dispatch_notice_deliveries_sync(session, *, notice_id: uuid.UUID) -> dict:
             continue
 
         if d.channel == NoticeChannel.SMS:
-            if settings.USE_MOCK_SMS:
-                d.provider_ref = f"mock_sms_{uuid.uuid4().hex[:12]}"
-                d.status = NoticeDeliveryStatus.DEMO_DELIVERED
-                d.delivered_at = now_utc
-                d.error_message = None
+            sms_res = send_sms_sync(
+                phone=d.recipient_address,
+                body=notice.body_preview,
+                reference_id=str(notice.id),
+                is_test=False,
+            )
+            d.provider_ref = sms_res.provider_ref[:180] if sms_res.provider_ref else None
+            d.status = NoticeDeliveryStatus(sms_res.status)
+            d.error_message = sms_res.error_message[:500] if sms_res.error_message else None
+            d.delivered_at = now_utc if sms_res.status != "FAILED" else None
+            if sms_res.status == "DEMO_DELIVERED":
                 demo_count += 1
+            elif sms_res.status == "SENT":
+                sent_count += 1
             else:
-                d.status = NoticeDeliveryStatus.FAILED
-                d.error_message = (
-                    "Live SMS provider adapter is not configured yet (set USE_MOCK_SMS=true for demo mode)."
-                )
-                d.delivered_at = None
                 failed_count += 1
             updated += 1
             continue
 
         if d.channel == NoticeChannel.WHATSAPP:
-            if settings.USE_MOCK_WHATSAPP:
-                d.provider_ref = f"mock_whatsapp_{uuid.uuid4().hex[:12]}"
-                d.status = NoticeDeliveryStatus.DEMO_DELIVERED
-                d.delivered_at = now_utc
-                d.error_message = None
+            wa_res = send_whatsapp_sync(
+                phone=d.recipient_address,
+                body_fallback=notice.body_preview,
+                document_url=signed_download_url,
+                document_filename=doc.original_filename if doc else None,
+                reference_id=str(notice.id),
+                is_test=False,
+            )
+            d.provider_ref = wa_res.provider_ref[:180] if wa_res.provider_ref else None
+            d.status = NoticeDeliveryStatus(wa_res.status)
+            d.error_message = wa_res.error_message[:500] if wa_res.error_message else None
+            d.delivered_at = now_utc if wa_res.status != "FAILED" else None
+            if wa_res.status == "DEMO_DELIVERED":
                 demo_count += 1
+            elif wa_res.status == "SENT":
+                sent_count += 1
             else:
-                d.status = NoticeDeliveryStatus.FAILED
-                d.error_message = (
-                    "Live WhatsApp provider adapter is not configured yet (set USE_MOCK_WHATSAPP=true for demo mode)."
-                )
-                d.delivered_at = None
                 failed_count += 1
             updated += 1
+            continue
 
+    # Persist all succeeded/terminal deliveries before raising so retries never duplicate sends
     session.commit()
+    if transient_exc is not None:
+        raise transient_exc
+
     if failed_count > 0 and (sent_count + demo_count) > 0:
         overall = "partial"
     elif failed_count > 0:

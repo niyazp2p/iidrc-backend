@@ -123,3 +123,33 @@ def split_bulk_notice_pdf(
             )
         except TRANSIENT_EXCEPTIONS as exc:
             raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))
+
+@celery_app.task(
+    bind=True,
+    base=BaseIIDRCTask,
+    name="documents.generate_mail_merge_pdfs",
+    job_type="MAIL_MERGE_PDF_GEN",
+    queue_name=QueueName.DOCUMENTS.value,
+    max_retries=2,
+    soft_time_limit=1200,
+    time_limit=1260,
+)
+def generate_mail_merge_pdfs(
+    self: BaseIIDRCTask,
+    *,
+    batch_id: str,
+    **meta: Any,
+) -> dict[str, Any]:
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
+    lock_key = f"mm_pdf:{batch_id}"
+
+    with sync_distributed_lock(lock_key, ttl_seconds=1260) as acquired:
+        if not acquired:
+            logger.info(f"Skipping duplicate mail-merge PDF gen for {batch_id} (lock held).")
+            return {"status": "skipped_locked", "batch_id": batch_id}
+        try:
+            from app.modules.mail_merge.service import generate_mail_merge_pdfs_sync
+
+            return generate_mail_merge_pdfs_sync(batch_id=batch_id, job_id=task_id)
+        except TRANSIENT_EXCEPTIONS as exc:
+            raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))

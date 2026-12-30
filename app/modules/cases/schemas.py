@@ -132,6 +132,8 @@ class CaseListItem(BaseModel):
     client_serial_no: str | None = None
     loan_id: str | None = None
     claimant_org_id: uuid.UUID | None = None
+    bulk_folder_id: uuid.UUID | None = None
+    import_batch_id: uuid.UUID | None = None
     title: str
     dispute_category: str
     claim_amount: Decimal | None = None
@@ -161,6 +163,9 @@ class CaseDetailResponse(BaseModel):
     loan_id: str | None = None
     claimant_org_id: uuid.UUID | None = None
     created_by_id: uuid.UUID
+    import_batch_id: uuid.UUID | None = None
+    bulk_folder_id: uuid.UUID | None = None
+    source_lead_id: uuid.UUID | None = None
     source_lead_id: uuid.UUID | None = None
     title: str
     dispute_category: str

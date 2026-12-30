@@ -31,6 +31,9 @@ class CaseImportSourceType(str, Enum):
     ORG_REQUEST = "ORG_REQUEST"
     ADMIN_DIRECT = "ADMIN_DIRECT"
 
+class CaseImportIntakeMode(str, Enum):
+    FULL_CASE = "FULL_CASE"
+    MAIL_MERGE = "MAIL_MERGE"
 
 class CaseImportBatchStatus(str, Enum):
     SUBMITTED = "SUBMITTED"
@@ -186,6 +189,12 @@ class CaseImportBatch(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         default=CaseImportSourceType.ADMIN_DIRECT.value,
         server_default=CaseImportSourceType.ADMIN_DIRECT.value,
     )
+    intake_mode: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=CaseImportIntakeMode.FULL_CASE.value,
+        server_default=CaseImportIntakeMode.FULL_CASE.value,
+    )
 
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_format: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -279,6 +288,10 @@ class CaseImportBatch(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "total_rows >= 0 AND valid_rows >= 0 AND invalid_rows >= 0 "
             "AND created_cases_count >= 0 AND missing_pdf_count >= 0 AND orphan_pdf_count >= 0",
             name="non_negative_batch_counts",
+        ),
+        CheckConstraint(
+            "intake_mode IN ('FULL_CASE','MAIL_MERGE')",
+            name="valid_intake_mode",
         ),
         Index("ix_case_import_batches_status_created", "status", text("created_at DESC")),
         Index("ix_case_import_batches_source_status", "source_type", "status"),

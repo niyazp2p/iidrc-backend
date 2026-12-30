@@ -111,3 +111,33 @@ def confirm_and_create_cases(
             return {"status": "scaffold", "batch_id": batch_id}
         except TRANSIENT_EXCEPTIONS as exc:
             raise self.retry(exc=exc, countdown=20 * (2 ** self.request.retries))
+
+@celery_app.task(
+    bind=True,
+    base=BaseIIDRCTask,
+    name="imports.stage_mail_merge_draft",
+    job_type="MAIL_MERGE_STAGE",
+    queue_name=QueueName.IMPORTS.value,
+    max_retries=2,
+    soft_time_limit=600,
+    time_limit=660,
+)
+def stage_mail_merge_draft(
+    self: BaseIIDRCTask,
+    *,
+    batch_id: str,
+    **meta: Any,
+) -> dict[str, Any]:
+    task_id = meta.get("job_id") or getattr(self.request, "id", None)
+    lock_key = f"mm_stage:{batch_id}"
+
+    with sync_distributed_lock(lock_key, ttl_seconds=660) as acquired:
+        if not acquired:
+            logger.info(f"Skipping duplicate mail-merge draft stage for {batch_id} (lock held).")
+            return {"status": "skipped_locked", "batch_id": batch_id}
+        try:
+            from app.modules.mail_merge.service import stage_mail_merge_draft_sync
+
+            return stage_mail_merge_draft_sync(batch_id=batch_id, job_id=task_id)
+        except TRANSIENT_EXCEPTIONS as exc:
+            raise self.retry(exc=exc, countdown=20 * (2 ** self.request.retries))

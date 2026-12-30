@@ -62,6 +62,7 @@ from app.modules.case_imports.models import (
     CaseImportBatch,
     CaseImportBatchStatus,
     CaseImportFileFormat,
+    CaseImportIntakeMode,
     CaseImportMessage,
     CaseImportRow,
     CaseImportRowStatus,
@@ -258,6 +259,13 @@ def _csv_safe(value: object) -> str:
     return ("'" + s) if s.startswith(_CSV_FORMULA_PREFIXES) else s
 
 
+def _is_mail_merge_batch(batch: CaseImportBatch) -> bool:
+    return (
+        getattr(batch, "intake_mode", CaseImportIntakeMode.FULL_CASE.value)
+        == CaseImportIntakeMode.MAIL_MERGE.value
+    )
+
+
 def _find_job_sync(session: Session, job_id: str | None) -> BackgroundJob | None:
     if not job_id:
         return None
@@ -451,6 +459,7 @@ def _validate_single_row(
     org_name: str | None,
     seen_loan_ids: set[str],
     existing_db_loan_ids: set[str],
+    require_address: bool = True,
 ) -> tuple[str, dict[str, Any] | None, list[dict[str, str]]]:
     errors: list[dict[str, str]] = []
 
@@ -474,7 +483,7 @@ def _validate_single_row(
     elif phone_err:
         errors.append({"field": "respondent_phone", "message": phone_err})
 
-    if not respondent_address:
+    if require_address and not respondent_address:
         errors.append({"field": "respondent_address", "message": "Borrower address is required."})
 
     if not loan_id:
@@ -553,7 +562,7 @@ def _validate_single_row(
         respondent_name=respondent_name[:160],
         respondent_email=respondent_email,
         respondent_phone=respondent_phone,
-        respondent_address=respondent_address,
+        respondent_address=respondent_address or None,
         co_borrower_1_name=co_name[:160] if co_name else None,
         co_borrower_1_email=co_email,
         co_borrower_1_phone=co_phone,
@@ -924,6 +933,9 @@ async def _hydrate_batch_summaries(
                 assigned_by_id=b.assigned_by_id,
                 assigned_at=b.assigned_at,
                 source_type=CaseImportSourceType(b.source_type),
+                intake_mode=CaseImportIntakeMode(
+                    getattr(b, "intake_mode", None) or CaseImportIntakeMode.FULL_CASE.value
+                ),
                 file_name=b.file_name,
                 file_format=CaseImportFileFormat(b.file_format),
                 zip_file_name=b.zip_file_name,
@@ -1029,6 +1041,7 @@ async def upload_admin_batch(
     file_bytes: bytes,
     client_org_id: uuid.UUID | None,
     meta: RequestMeta,
+    intake_mode: CaseImportIntakeMode = CaseImportIntakeMode.FULL_CASE,
 ) -> ImportBatchCreateResponse:
     if client_org_id is not None and await db.get(ClientOrg, client_org_id) is None:
         raise NotFoundError("Claimant organization not found.", code="ORG_NOT_FOUND")
@@ -1055,6 +1068,7 @@ async def upload_admin_batch(
         client_org_id=client_org_id,
         uploaded_by_id=principal.user_id,
         source_type=CaseImportSourceType.ADMIN_DIRECT.value,
+        intake_mode=intake_mode.value,
         file_name=sanitize_filename(file_name),
         file_format=file_format,
         storage_public_id=public_id,
@@ -1078,6 +1092,7 @@ async def upload_admin_batch(
             new_value={
                 "batch_code": batch_code,
                 "source_type": batch.source_type,
+                "intake_mode": batch.intake_mode,
                 "file_name": batch.file_name,
                 "client_org_id": str(client_org_id) if client_org_id else None,
             },
@@ -1100,6 +1115,9 @@ async def upload_admin_batch(
         client_org_id=batch.client_org_id,
         folder_id=batch.folder_id,
         source_type=CaseImportSourceType(batch.source_type),
+        intake_mode=CaseImportIntakeMode(
+            getattr(batch, "intake_mode", None) or CaseImportIntakeMode.FULL_CASE.value
+        ),
         file_name=batch.file_name,
         file_format=CaseImportFileFormat(batch.file_format),
         zip_file_name=batch.zip_file_name,
@@ -1160,6 +1178,7 @@ async def create_org_bulk_request(
         client_org_id=org.id,
         uploaded_by_id=principal.user_id,
         source_type=CaseImportSourceType.ORG_REQUEST.value,
+        intake_mode=CaseImportIntakeMode.FULL_CASE.value,
         file_name=sanitize_filename(excel_file_name),
         file_format=file_format,
         storage_public_id=excel_pub_id,
@@ -1238,6 +1257,9 @@ async def create_org_bulk_request(
         client_org_id=batch.client_org_id,
         folder_id=batch.folder_id,
         source_type=CaseImportSourceType(batch.source_type),
+        intake_mode=CaseImportIntakeMode(
+            getattr(batch, "intake_mode", None) or CaseImportIntakeMode.FULL_CASE.value
+        ),
         file_name=batch.file_name,
         file_format=CaseImportFileFormat(batch.file_format),
         zip_file_name=batch.zip_file_name,
@@ -1676,7 +1698,11 @@ async def patch_import_row(
         other_loans.discard("")
 
         status_val, norm, errs = _validate_single_row(
-            merged, org_name=org_name, seen_loan_ids=set(other_loans), existing_db_loan_ids=existing_db_loans
+            merged,
+            org_name=org_name,
+            seen_loan_ids=set(other_loans),
+            existing_db_loan_ids=existing_db_loans,
+            require_address=not _is_mail_merge_batch(batch),
         )
         row.validation_status = status_val
         row.normalized_data = norm
@@ -1795,6 +1821,7 @@ async def revalidate_batch(
         raise ConflictError(f"Cannot revalidate batch in status '{batch.status}'.")
 
     org_name = (await db.get(ClientOrg, batch.client_org_id)).name if batch.client_org_id else None
+    is_mail_merge = _is_mail_merge_batch(batch)
     rows = list(
         (
             await db.execute(
@@ -1839,7 +1866,11 @@ async def revalidate_batch(
         if r.validation_status == CaseImportRowStatus.SKIPPED.value:
             continue
         st, norm, errs = _validate_single_row(
-            r.raw_data or {}, org_name=org_name, seen_loan_ids=seen_loans, existing_db_loan_ids=existing_db_loans
+            r.raw_data or {},
+            org_name=org_name,
+            seen_loan_ids=seen_loans,
+            existing_db_loan_ids=existing_db_loans,
+            require_address=not is_mail_merge,
         )
         r.validation_status, r.normalized_data, r.errors = st, norm, errs
         if st == CaseImportRowStatus.VALID.value:
@@ -2977,6 +3008,7 @@ def run_parse_and_validate_sync(
         if batch is None:
             return {"status": "missing_batch", "batch_id": str(bid)}
 
+        is_mail_merge = _is_mail_merge_batch(batch)
         batch.status = CaseImportBatchStatus.PARSING.value
         batch.error_summary = None
         session.flush()
@@ -3007,7 +3039,12 @@ def run_parse_and_validate_sync(
                 j.status, j.finished_at = JobStatus.FAILED.value, utcnow()
             return {"status": "failed", "batch_id": str(bid), "error": batch.error_summary}
 
-        missing_headers = [h for h in _REQUIRED_CORE_HEADERS if h not in canon_headers]
+        req_headers = (
+            tuple(h for h in _REQUIRED_CORE_HEADERS if h != "respondent_address")
+            if is_mail_merge
+            else _REQUIRED_CORE_HEADERS
+        )
+        missing_headers = [h for h in req_headers if h not in canon_headers]
         if missing_headers:
             labels = [_HEADER_DISPLAY_LABELS.get(h, h) for h in missing_headers]
             batch.status = CaseImportBatchStatus.HAS_ERRORS.value
@@ -3056,7 +3093,11 @@ def run_parse_and_validate_sync(
             inserted_rows: list[CaseImportRow] = []
             for row_num, row_dict in raw_rows:
                 st, norm, errs = _validate_single_row(
-                    row_dict, org_name=org_name, seen_loan_ids=seen_loans, existing_db_loan_ids=existing_db_loans
+                    row_dict,
+                    org_name=org_name,
+                    seen_loan_ids=seen_loans,
+                    existing_db_loan_ids=existing_db_loans,
+                    require_address=not is_mail_merge,
                 )
                 valid_count += int(st == CaseImportRowStatus.VALID.value)
                 invalid_count += int(st != CaseImportRowStatus.VALID.value)

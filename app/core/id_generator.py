@@ -141,3 +141,22 @@ def next_bulk_notice_batch_code_sync(
     yr = year or current_year_ist()
     seq = next_sequence_value_sync(session, f"BULK_NOTICE:{yr}")
     return format_bulk_notice_batch_code(yr, seq)
+
+def format_mail_merge_batch_code(year: int, seq: int) -> str:
+    return f"MMB-{year}-{seq:04d}"
+
+
+async def next_mail_merge_batch_code(
+    session: AsyncSession, year: int | None = None
+) -> str:
+    yr = year or current_year_ist()
+    seq = await next_sequence_value(session, f"MAIL_MERGE:{yr}")
+    return format_mail_merge_batch_code(yr, seq)
+
+
+def next_mail_merge_batch_code_sync(
+    session: Session, year: int | None = None
+) -> str:
+    yr = year or current_year_ist()
+    seq = next_sequence_value_sync(session, f"MAIL_MERGE:{yr}")
+    return format_mail_merge_batch_code(yr, seq)

@@ -12,6 +12,7 @@ from app.modules.case_imports.models import (
     BulkZipDocType,
     CaseImportBatchStatus,
     CaseImportFileFormat,
+    CaseImportIntakeMode,
     CaseImportRowStatus,
     CaseImportSourceType,
     RowPdfMatchStatus,
@@ -39,6 +40,7 @@ class ImportBatchCreateResponse(BaseModel):
     client_org_id: uuid.UUID | None = None
     folder_id: uuid.UUID | None = None
     source_type: CaseImportSourceType = CaseImportSourceType.ADMIN_DIRECT
+    intake_mode: CaseImportIntakeMode = CaseImportIntakeMode.FULL_CASE
     file_name: str
     file_format: CaseImportFileFormat
     zip_file_name: str | None = None
@@ -48,6 +50,7 @@ class ImportBatchCreateResponse(BaseModel):
     celery_task_id: str | None = None
     created_at: datetime
     message: str
+    
 
 
 class OrgBulkRequestResubmitResponse(BaseModel):
@@ -87,6 +90,7 @@ class ImportBatchSummary(BaseModel):
     assigned_by_id: uuid.UUID | None = None
     assigned_at: datetime | None = None
     source_type: CaseImportSourceType = CaseImportSourceType.ADMIN_DIRECT
+    intake_mode: CaseImportIntakeMode = CaseImportIntakeMode.FULL_CASE
     file_name: str
     file_format: CaseImportFileFormat
     zip_file_name: str | None = None

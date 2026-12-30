@@ -34,6 +34,7 @@ from app.modules.workflow.router import router as workflow_router
 from app.modules.vendors.router import admin_vendors_router
 from app.modules.arbitrators.workload_router import admin_arbitrators_router
 from app.modules.bulk_notices.router import router as bulk_notices_pdf_router
+from app.modules.mail_merge.templates_router import router as notice_templates_router
 from app.modules.vendors.dispatch_router import (
     case_courier_router,
     courier_dispatches_router,
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
     app.include_router(arbitrators_router, prefix=settings.API_V1_PREFIX)
     app.include_router(arbitrator_me_router, prefix=settings.API_V1_PREFIX)
     app.include_router(bulk_notices_pdf_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(notice_templates_router, prefix=settings.API_V1_PREFIX)
 
     client_portal_router = getattr(platform_users_router_module, "client_router", None)
     if client_portal_router is not None:

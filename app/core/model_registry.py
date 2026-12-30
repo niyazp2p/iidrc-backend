@@ -18,6 +18,7 @@ MODEL_MODULES: tuple[str, ...] = (
     "app.modules.invoicing.models",
     "app.modules.vendors.models",
     "app.modules.bulk_notices.models",
+    "app.modules.mail_merge.models",
 )
 
 

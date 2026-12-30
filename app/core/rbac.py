@@ -113,6 +113,11 @@ PERMISSIONS_CATALOG: dict[str, str] = {
     "vault:docs:verify": "Run SHA-256 document integrity verification",
     "notices:send": "Dispatch single-case notices",
     "notices:bulk:send": "Dispatch bulk notices across selected cases",
+    "templates:read": "View notice and mail-merge templates",
+    "templates:manage": "Create, update, and version notice templates",
+    "mail_merge:draft": "Create and edit draft mail-merge batches and stage draft cases",
+    "mail_merge:test": "Send internal QA test previews for mail-merge batches",
+    "mail_merge:submit": "Submit mail-merge batches to register cases and dispatch notices",
     # Hearings, MIS & Invoicing
     "hearings:manage": "Create/reschedule virtual hearing rooms",
     "hearings:host": "Host hearing, admit participants, control recording",

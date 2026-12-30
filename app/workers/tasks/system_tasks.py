@@ -89,14 +89,33 @@ def cleanup_temp_files(self: BaseIIDRCTask, max_age_hours: int = 12, **meta) -> 
         cutoff_ts = time.time() - (max_age_hours * 3600)
         removed = 0
         if tmp_root.exists():
-            for entry in tmp_root.glob("iidrc_import_*"):
-                try:
-                    if entry.stat().st_mtime < cutoff_ts:
-                        if entry.is_dir():
-                            shutil.rmtree(entry, ignore_errors=True)
-                        else:
-                            entry.unlink(missing_ok=True)
-                        removed += 1
-                except Exception as exc:
-                    logger.warning(f"Failed removing temp entry {entry}: {exc}")
+            # 1. Remove aged scratch entries matching temp prefixes
+            for pattern in ("iidrc_import_*", "iidrc_zip_*"):
+                for entry in tmp_root.glob(pattern):
+                    try:
+                        if entry.stat().st_mtime < cutoff_ts:
+                            if entry.is_dir():
+                                shutil.rmtree(entry, ignore_errors=True)
+                            else:
+                                entry.unlink(missing_ok=True)
+                            removed += 1
+                    except Exception as exc:
+                        logger.warning(f"Failed removing temp entry {entry}: {exc}")
+
+            # 2. Remove aged files inside persistent spool dirs (keep parent dirs intact)
+            for spool_name in ("iidrc_imports", "iidrc_zip_spool"):
+                spool_dir = tmp_root / spool_name
+                if not spool_dir.is_dir():
+                    continue
+                for entry in spool_dir.iterdir():
+                    try:
+                        if entry.stat().st_mtime < cutoff_ts:
+                            if entry.is_dir():
+                                shutil.rmtree(entry, ignore_errors=True)
+                            else:
+                                entry.unlink(missing_ok=True)
+                            removed += 1
+                    except Exception as exc:
+                        logger.warning(f"Failed removing spool entry {entry}: {exc}")
+
         return {"status": "ok", "removed_entries": removed}

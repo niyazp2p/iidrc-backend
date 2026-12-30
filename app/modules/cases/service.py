@@ -275,7 +275,7 @@ async def _register_case_in_tx(
         org = await db.get(ClientOrg, case.claimant_org_id)
         if org is not None:
             prefix = (org.serial_prefix or org.code).upper()
-            seq = await next_sequence_value(db, f"CLIENT_SERIAL:{org.code.upper()}:{year}")
+            seq = await next_sequence_value(db, f"CLIENT_SERIAL:{prefix}:{year}")
             case.client_serial_no = f"{prefix}-{year}-{seq:04d}"
 
     case.status = CaseStatus.REGISTERED.value

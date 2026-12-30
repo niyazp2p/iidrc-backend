@@ -50,4 +50,8 @@ CELERY_TASK_ROUTES: dict[str, dict[str, str]] = {
     "scheduler.send_hearing_reminders": {"queue": QueueName.EMAILS.value, "routing_key": QueueName.EMAILS.value},
     "scheduler.check_overdue_invoices": {"queue": QueueName.REPORTS.value, "routing_key": QueueName.REPORTS.value},
     "scheduler.send_weekly_client_mis": {"queue": QueueName.REPORTS.value, "routing_key": QueueName.REPORTS.value},
+    #Notices
+    "notices.submit_mail_merge_batch": {"queue": QueueName.EMAILS.value, "routing_key": QueueName.EMAILS.value},
+    "imports.stage_mail_merge_draft": {"queue": QueueName.IMPORTS.value, "routing_key": QueueName.IMPORTS.value},
+    "documents.generate_mail_merge_pdfs": {"queue": QueueName.DOCUMENTS.value, "routing_key": QueueName.DOCUMENTS.value},
 }

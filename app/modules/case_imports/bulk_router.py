@@ -399,7 +399,7 @@ async def bulk_stage_advance(
                 case_id=cid,
                 from_status=case.status,
                 to_status=case.status,
-                actor_id=principal.user_id,
+                changed_by_id=principal.user_id,
                 actor_staff_code_snapshot=principal.staff_code,
                 reason=f"Bulk stage {old_stage}->{case.current_stage}: {payload.reason}",
             )
